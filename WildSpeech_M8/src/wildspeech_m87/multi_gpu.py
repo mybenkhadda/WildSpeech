@@ -42,10 +42,30 @@ def _copy_atomic(src, dest):
         tmp.unlink(missing_ok=True)
 
 
+def _quarantine_orphans(root):
+    # A previous interruption could leave NPZ published just before Parquet.
+    # Preserve, do not delete, incomplete objects outside the live shard index.
+    folder = Path(root) / "shards"
+    quarantine = Path(root) / "quarantine_incomplete"
+    if not folder.exists():
+        return
+    for tensor in folder.glob("*_phonetic.npz"):
+        if not tensor.with_suffix(".parquet").exists():
+            quarantine.mkdir(parents=True, exist_ok=True)
+            dest = quarantine / tensor.name
+            if dest.exists():
+                raise RuntimeError(f"Conflicting quarantined NPZ: {dest}")
+            os.replace(tensor, dest)
+            print(f"[multi-GPU] quarantined incomplete tensor {tensor.name}", flush=True)
+
+
 def merge_completed(master, worker_roots, inventory):
     """Move complete pairs only; never overwrite old Colab/Kaggle shards."""
     master = Path(master)
     master.mkdir(parents=True, exist_ok=True)
+    _quarantine_orphans(master)
+    for w in worker_roots:
+        _quarantine_orphans(w)
     current = pairs(master)
     known = set()
     allowed = set(inventory.uid.astype(str))
