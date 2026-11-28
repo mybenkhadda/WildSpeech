@@ -170,7 +170,8 @@ def _run_slice(rows,sources,phone,vad,registry,target_map,timings=None):
     return out,tensors
 
 def extract(config,inventory,phone=None,vad=None,shard_size=48,max_clips=0,
-            vad_method="silero",staging_dir=None,profile_every=4):
+            vad_method="silero",staging_dir=None,profile_every=4,
+            eligible_uids=None,consolidate=True):
     config.validate()
     root=config.output();root.mkdir(parents=True,exist_ok=True)
     # Resolve the immutable MODEL revision *before* deciding whether a shard
@@ -202,8 +203,15 @@ def extract(config,inventory,phone=None,vad=None,shard_size=48,max_clips=0,
     _atomic_parquet(targets,target_path)
     target_map=registry.lookups(targets)
     seen=_load_existing(root)
-    todo=inventory[~inventory.uid.isin(seen)].sort_values(
-        ["split","duration_sec","uid"],kind="stable")
+    todo=inventory[~inventory.uid.isin(seen)].copy()
+    if eligible_uids is not None:
+        eligible=set(eligible_uids)
+        unknown=eligible-set(inventory.uid)
+        if unknown:raise RuntimeError("Worker eligible IDs not in full inventory")
+        todo=todo[todo.uid.isin(eligible)]
+    todo["_split_priority"]=todo["split"].map({"train":0,"test":1}).fillna(2)
+    todo=todo.sort_values(["_split_priority","duration_sec","uid"],kind="stable")
+    todo=todo.drop(columns=["_split_priority"])
     if max_clips:todo=todo.head(int(max_clips))
     shards_dir=root/"shards"
     counter=0
@@ -271,7 +279,13 @@ def extract(config,inventory,phone=None,vad=None,shard_size=48,max_clips=0,
     if timeline:
         _atomic_parquet(pd.DataFrame(timeline),
             root/"manifests"/"timing_profile_PRIVATE.parquet")
-    return summarize_cache(root,inventory,strict=not bool(max_clips))
+    if not consolidate:
+        # Worker jobs own disjoint clip partitions. No shared-cache aggregation
+        # or full-feature rewrite until the parent has merged all shard pairs.
+        return {"processed":sum(int(t["clips"]) for t in timeline),
+                "failed":sum(int(t["failed"]) for t in timeline),
+                "shards":counter}
+    return summarize_cache(root,inventory,strict=not bool(max_clips) and eligible_uids is None)
 
 def summarize_cache(root,inventory,strict=True):
     root=Path(root)
