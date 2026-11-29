@@ -391,20 +391,46 @@ def extract_words(config,inventory,max_clips=0,batch_size=8,
             "n_valid":int((final.get("word_status",pd.Series(dtype=str))=="VALID").sum()),
             "path":str(out),"word_segment_source":"selected_response_v1"}
 
-def load_features(root,word_optional=True):
-    root=Path(root)
-    f=pd.read_parquet(root/"features"/"phonetic_clip_features_PRIVATE.parquet")
+def load_features(root, word_optional=True, allow_partial=True):
+    """Load the M8.7 phonetic table with optional Qwen3-ASR word features.
+
+    Uses the consolidated Parquet if present. For an incomplete or resumed
+    extraction, falls back to completed phonetic shard Parquets. Never
+    interprets missing word ASR as a measured zero score.
+    """
+    root = Path(root)
+    merged_path = root/"features"/"phonetic_clip_features_PRIVATE.parquet"
+    if merged_path.is_file():
+        f = pd.read_parquet(merged_path)
+    elif allow_partial:
+        shards = sorted((root/"shards").glob("*_phonetic.parquet"))
+        if not shards:
+            raise FileNotFoundError(
+                f"No consolidated M8.7 features or phonetic shards in {root}"
+            )
+        f = pd.concat([pd.read_parquet(p) for p in shards],
+                      ignore_index=True)
+    else:
+        raise FileNotFoundError(
+            f"Full M8.7 feature table not created: {merged_path}"
+        )
+
+    if "uid" not in f or f["uid"].isna().any() or f.uid.duplicated().any():
+        raise RuntimeError("Missing, null or duplicate phonetic cache UIDs")
     if word_optional and (root/"features"/"word_asr_PRIVATE.parquet").is_file():
-        w=pd.read_parquet(root/"features"/"word_asr_PRIVATE.parquet")
-        # The phonetic extraction marks word_partial_available=0 (unavailable)
-        # until the optional word recognizer has run. Replace that PLACEHOLDER
-        # with the actual word result; do not create misleading _x/_y columns.
-        shared=(set(f.columns)&set(w.columns))-{"uid"}
-        if shared-{"word_partial_available"}:
-            raise RuntimeError(f"Unexpected word/phonetic feature name collision: {shared}")
+        w = pd.read_parquet(root/"features"/"word_asr_PRIVATE.parquet")
+        if "uid" not in w or w.uid.isna().any() or w.uid.duplicated().any():
+            raise RuntimeError("Missing, null or duplicate word cache UIDs")
+        if not set(w.uid).issubset(set(f.uid)):
+            raise RuntimeError("Word cache has clip IDs absent from phonetic cache")
+        # The phonetic table holds a placeholder until the optional
+        # word-ASR model is run. Avoid suffixes or false measured zeroes.
+        shared = (set(f.columns) & set(w.columns)) - {"uid"}
+        if shared - {"word_partial_available"}:
+            raise RuntimeError(
+                f"Unexpected word/phonetic feature collision: {shared}"
+            )
         if "word_partial_available" in shared:
-            f=f.drop(columns=["word_partial_available"])
-        if w.uid.duplicated().any():
-            raise RuntimeError("Duplicate word cache IDs")
-        f=f.merge(w,on="uid",how="left",validate="one_to_one")
+            f = f.drop(columns=["word_partial_available"])
+        f = f.merge(w, on="uid", how="left", validate="one_to_one")
     return f
