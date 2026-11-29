@@ -2,7 +2,7 @@
 
 **Status: implemented, syntax-checked, tested on synthetic clip data. NOT yet run on private WildSpeech M8.7 archive or the original frozen 100 folds. No improvement has been claimed.**
 
-This directory is a *non-destructive overlay* for the existing `mybenkhadda/WildSpeech` repository, branch `m87-kaggle-gpu-drive`. Copy `WildSpeech_M8/src/wildspeech_m88/` into the matching repository source directory (or use the supplied master notebook's automatic ZIP-overlay cell). The original M8.4–M8.7 files are untouched.
+This implementation is **committed directly to `mybenkhadda/WildSpeech`, branch `m87-kaggle-gpu-drive`**. The master notebook automatically clones that branch and loads `wildspeech_m88`. The downloadable ZIP is an offline copy/optional recovery overlay; no manual code upload is needed when GitHub is accessible. The original M8.4–M8.7 files are untouched.
 
 ## What is included
 
@@ -28,7 +28,7 @@ M8.7 evidence: 24,518 cached clips, 120 projected WavLM dimensions, low target m
 
 ## Minimal workflow
 
-1. Use the master notebook with `M88_PHONOFUSION_CODE.zip` attached to Colab/Drive or Kaggle input. It clones the M8.7 source branch and overlays only new `wildspeech_m88` files.
+1. Open `WildSpeech_M8/notebooks/WILDSPEECH_M88_PHONOFUSION_MASTER.ipynb` directly from the GitHub branch in Colab. It clones the branch and imports the already committed `wildspeech_m88` source. The ZIP is a fallback for offline use only.
 2. For the processed cache, it downloads the private Zenodo backup **only when missing**, verifies the ZIP SHA hashes and each individual restored file, and refuses mismatches.
 3. It loads exactly the original six competition CSVs (from Drive or by direct download of just CSVs from raw Zenodo record).
 4. It validates cache fingerprints and ID mappings, materializes `p01_clip_evidence_PRIVATE.parquet`, and creates a **training-only** human QA review sheet.
