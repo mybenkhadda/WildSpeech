@@ -415,6 +415,58 @@ def full_research_atlas(output_root, data, folds, i5, i4, candidates, clips,
             _figure(fig,"13 · Descriptive sensitivity to evidence coverage",
                     "13_coverage_vs_gain",support_plot,(11,max(5,len(tab_support)*.4)))
 
+    # Architectural contrasts are descriptive matched-model comparisons,
+    # not a post-hoc extension of the scientific promotion gates.
+    contrasts=(
+        ("I4","I5","Additional M8.6 screening intelligence"),
+        ("I5","C0","Recording nuisance contribution"),
+        ("C0","E1","WavLM and free CTC beyond nuisance"),
+        ("C0","E2","Mapped phonetic branch beyond nuisance"),
+        ("E1","E3","Sentence-oriented speech view vs WavLM/free"),
+        ("C0","E4","Cross-fitted item teacher vs nuisance"),
+        ("E4","E5","Speech–Screening Innovation vs item teacher"),
+        ("E5","E6","Soft speech prototypes vs innovation"),
+        ("E5","E7","Reliability gate vs innovation"),
+        ("E7","E8","Task-mixture model vs gated residual"),
+    )
+    contrasts_rows=[]
+    for left,right,desc in contrasts:
+        if left not in frames or right not in frames:continue
+        z=_align(frames[left],frames[right])
+        for scheme,g in z.groupby("scheme"):
+            rep_r2=[];rep_mae=[];rep_rmse=[]
+            for repeat,h in g.groupby("repeat"):
+                a=_scores(h.y_true,h.baseline)
+                b=_scores(h.y_true,h.candidate)
+                rep_r2.append(b["r2"]-a["r2"])
+                rep_mae.append(a["mae"]-b["mae"])
+                rep_rmse.append(a["rmse"]-b["rmse"])
+            contrasts_rows.append({
+                "baseline":left,"candidate":right,
+                "comparison":left+" to "+right,"description":desc,
+                "scheme":scheme,"n_repeats":len(rep_r2),
+                "delta_r2":float(np.mean(rep_r2)),
+                "mae_reduction":float(np.mean(rep_mae)),
+                "rmse_reduction":float(np.mean(rep_rmse)),
+                "repeat_win_fraction":float(np.mean(np.asarray(rep_r2)>0)),
+            })
+    arch=pd.DataFrame(contrasts_rows)
+    _write(tab,"17_architecture_contrasts",arch)
+    if not arch.empty:
+        def contrastplot(fig,ax):
+            pivot=arch.pivot(index="comparison",columns="scheme",
+                            values="delta_r2")
+            x=np.arange(len(pivot))
+            w=.38
+            ax.bar(x-w/2,pivot.student,w,label="Student held-out")
+            ax.bar(x+w/2,pivot.school,w,label="School held-out")
+            ax.axhline(0,color="black",lw=.8)
+            ax.set_xticks(x,pivot.index,rotation=50,ha="right",fontsize=8)
+            ax.set_ylabel("Incremental pooled outcome ΔR²")
+            ax.legend()
+        _figure(fig,"14 · Which architectural module adds signal?",
+                "14_architecture_contrasts",contrastplot,(13,6))
+
     checks=[]
     byarm={row.get("arm"):row for row in comparisons}
     for arm in candidates:
@@ -457,6 +509,8 @@ def full_research_atlas(output_root, data, folds, i5, i4, candidates, clips,
        comparison.round(4).to_markdown(index=False),"",
        "## Preregistered scientific decisions","",
        decisions.round(4).to_markdown(index=False),"",
+       "## Descriptive architecture contrasts (not promotion tests)","",
+       arch.round(4).to_markdown(index=False) if not arch.empty else "Unavailable","",
        "## Training versus test evidence coverage","",
        evidence.round(3).to_markdown(index=False) if not evidence.empty else "Unavailable","",
        "## Interpretation and limitations",""]
