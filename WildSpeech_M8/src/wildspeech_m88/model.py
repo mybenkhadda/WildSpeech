@@ -4,19 +4,14 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import KFold
-from sklearn.pipeline import make_pipeline
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import Ridge
+from .gpu_ridge import ridge_model,training_report
 from .contracts import M88Config, ARMS
 from .teachers import clip_teacher_predictions
 from .pooling import StudentPooler, select_arm
 
 
-def _predictor(alpha):
-    return make_pipeline(SimpleImputer(strategy="constant",fill_value=0,
-                                       add_indicator=True),StandardScaler(),
-                         Ridge(alpha=alpha,solver="lsqr"))
+def _predictor(alpha,training_device="cpu"):
+    return ridge_model(alpha,training_device,solver="lsqr")
 
 
 def _select_students(clips, meta):
@@ -47,7 +42,7 @@ def _base_design(train_meta,val_meta,train_clips,val_clips):
     return a,b
 
 
-def _baseline_inner_oof(train_meta, train_clips, y, k, seed, alpha):
+def _baseline_inner_oof(train_meta, train_clips, y, k, seed, alpha, training_device="cpu"):
     n=len(train_meta)
     if n<max(k+1,6):
         raise RuntimeError("Insufficient students for inner outcome CV")
@@ -59,7 +54,7 @@ def _baseline_inner_oof(train_meta, train_clips, y, k, seed, alpha):
         cv=_select_students(train_clips,va).copy()
         cv["item_score"]=np.nan
         a,b=_base_design(tr,va,ct,cv)
-        oof[iv]=_predictor(alpha).fit(a,y[it]).predict(b)
+        oof[iv]=_predictor(alpha,training_device).fit(a,y[it]).predict(b)
     if not np.isfinite(oof).all():
         raise RuntimeError("Missing outcome baseline OOF")
     return oof
@@ -82,12 +77,12 @@ def _student_gate(x):
     return np.clip(.10+.90*coverage,.10,1.)
 
 
-def _fit_residual(arm,x,z,y,alpha):
+def _fit_residual(arm,x,z,y,alpha,training_device="cpu"):
     """Fit one residual expert or a support-weighted three-task mixture."""
     from .contracts import TASKS
     if arm != "E8":
         a=select_arm(x,arm);b=select_arm(z,arm)
-        m=_predictor(alpha).fit(a,y)
+        m=_predictor(alpha,training_device).fit(a,y)
         out=m.predict(b)
         if arm=="E7":out=out*_student_gate(z)
         return out
@@ -98,7 +93,7 @@ def _fit_residual(arm,x,z,y,alpha):
         prefix=task+"__"
         columns=[c for c in select_arm(x,"E8") if c.startswith(prefix)]
         if not columns:continue
-        m=_predictor(alpha).fit(x[columns],y)
+        m=_predictor(alpha,training_device).fit(x[columns],y)
         predictions.append(m.predict(z[columns]))
         count=pd.to_numeric(z.get(prefix+"count",pd.Series(0,index=z.index)),
                             errors="coerce").fillna(0).to_numpy(float)
@@ -132,18 +127,19 @@ def fit_fold(train_meta,val_meta,train_clips,val_clips,ytrain,
     xtr,xv=_base_design(train_meta,val_meta,
                          _official_clip_metadata(train_clips),
                          _official_clip_metadata(val_clips))
-    base_estimator=_predictor(config.outcome_ridge_alpha)
+    base_estimator=_predictor(config.outcome_ridge_alpha,config.training_device)
     base_estimator.fit(xtr,ytrain)
     base_recomputed=base_estimator.predict(xv)
     base_train_oof=_baseline_inner_oof(train_meta,
                         _official_clip_metadata(train_clips),ytrain,
                         config.folds_inner,config.seed,
-                        config.outcome_ridge_alpha)
+                        config.outcome_ridge_alpha,config.training_device)
     # Task experts' TRAIN predictions are independent of their student's
     # observed item scores. Validation teachers fit only outer TRAIN.
     tr_teach,va_teach=clip_teacher_predictions(
         train_clips,val_clips,views,
-        alpha=config.item_ridge_alpha,k=config.item_teacher_folds)
+        alpha=config.item_ridge_alpha,k=config.item_teacher_folds,
+        training_device=config.training_device)
     join_cols=[c for c in tr_teach.columns if c not in ("uid","subject_id","task")]
     train_with_teacher=train_clips.merge(tr_teach[["uid"]+join_cols],
                                          on="uid",how="left",validate="one_to_one")
@@ -161,13 +157,16 @@ def fit_fold(train_meta,val_meta,train_clips,val_clips,ytrain,
     residual_y=ytrain-base_train_oof
     preds={}
     for arm in config.arms:
-        correction=_fit_residual(arm,sx,sv,residual_y,config.correction_alpha)
+        correction=_fit_residual(arm,sx,sv,residual_y,config.correction_alpha,
+                                 config.training_device)
         if not np.isfinite(correction).all():
             raise RuntimeError(f"Nonfinite residual from {arm}")
         # Frozen original M8.6 validation prediction remains the anchor.
         preds[arm]=np.asarray(frozen_i5_val,dtype=float)+config.correction_strength*correction
     diagnostics={
         "n_outer_train":len(train_meta),"n_outer_val":len(val_meta),
+        "training_device":config.training_device,
+        "ridge_backend_telemetry":training_report(),
         "baseline_recomputed_frozen_mae":float(np.mean(np.abs(base_recomputed-frozen_i5_val))),
         "baseline_train_oof_rmse":float(np.sqrt(np.mean((base_train_oof-ytrain)**2))),
         "speech_features":len(sx.columns),
@@ -193,12 +192,13 @@ def fit_final(train_meta,test_meta,train_clips,test_clips,y,views,config,arm):
     a,b=_base_design(train_meta,test_meta,
                        _official_clip_metadata(train_clips),
                        _official_clip_metadata(test_clips))
-    base=_predictor(config.outcome_ridge_alpha).fit(a,y).predict(b)
+    base=_predictor(config.outcome_ridge_alpha,config.training_device).fit(a,y).predict(b)
     base_oof=_baseline_inner_oof(train_meta,
         _official_clip_metadata(train_clips),y,config.folds_inner,
-        config.seed,config.outcome_ridge_alpha)
+        config.seed,config.outcome_ridge_alpha,config.training_device)
     tr_teach,te_teach=clip_teacher_predictions(train_clips,test_clips,views,
-        alpha=config.item_ridge_alpha,k=config.item_teacher_folds)
+        alpha=config.item_ridge_alpha,k=config.item_teacher_folds,
+        training_device=config.training_device)
     cols=[x for x in tr_teach.columns if x not in ("uid","subject_id","task")]
     tr=train_clips.merge(tr_teach[["uid"]+cols],on="uid",validate="one_to_one")
     te=test_clips.merge(te_teach[["uid"]+cols],on="uid",validate="one_to_one")
@@ -206,7 +206,8 @@ def fit_final(train_meta,test_meta,train_clips,test_clips,y,views,config,arm):
                        min_clips=config.min_phenotype_clips,seed=config.seed).fit(tr)
     sx=pool.transform(tr,train_meta.index)
     sv=pool.transform(te,test_meta.index)
-    corr=_fit_residual(arm,sx,sv,y-base_oof,config.correction_alpha)
+    corr=_fit_residual(arm,sx,sv,y-base_oof,config.correction_alpha,
+                       config.training_device)
     ans=np.asarray(base+config.correction_strength*corr,float)
     if len(ans)!=len(test_meta) or not np.isfinite(ans).all():
         raise RuntimeError("Invalid final submission predictions")
