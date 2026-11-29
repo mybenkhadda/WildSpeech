@@ -52,7 +52,8 @@ def preflight(data_root,phase0_root,m86_root,cache_root,official=True):
     i5,sha=load_anchor(m86_root,data,folds,"I5")
     if sha!=bases["I5_oof_sha256"]:
         raise RuntimeError("M8.6 I5 anchor SHA drift")
-    cache,cache_info=verify_cache(cache_root,inventory,check_pairs=True)
+    cache,cache_info=verify_cache(cache_root,inventory,check_pairs=True,
+                                  allow_verified_rekey=True)
     # Original exact input inventory/model fingerprint is validated by M87;
     # do not assume a backup file's name proves provenance.
     if int(cache_info["n_clips"])!=len(inventory):
@@ -65,6 +66,15 @@ def prepare(data,inventory,cache,allow_unreviewed_child=False,human_qa_pass=Fals
     frame=join_official(inventory,cache,data.train_students,data.test_students)
     if offline_rescored is not None and Path(offline_rescored).is_file():
         rescored=pd.read_parquet(offline_rescored)
+        if "cache_original_uid" in frame:
+            # Offline NPZ rescoring originates from the immutable M8.7 UID.
+            # For verified path-prefix aliases, remap the derived table in
+            # memory with the same audited one-to-one cache-to-official map.
+            lookup=dict(zip(frame.cache_original_uid.astype(str),
+                            frame.uid.astype(str)))
+            if set(rescored.uid.astype(str)).issubset(lookup):
+                rescored=rescored.copy()
+                rescored["uid"]=rescored.uid.astype(str).map(lookup)
         if rescored.uid.isna().any() or rescored.uid.duplicated().any() or \
                 set(rescored.uid)-set(frame.uid):
             raise RuntimeError("Offline target repair contains bad clip IDs")
@@ -138,7 +148,8 @@ def evaluate(data_root,phase0_root,m86_root,cache_root,output_root,
         "m88_engine_sources_sha256": {
             name: sha256_file(Path(__file__).parent / name)
             for name in ("runner.py","model.py","teachers.py","pooling.py",
-                         "evidence.py","gpu_ridge.py","contracts.py")
+                         "evidence.py","gpu_ridge.py","contracts.py",
+                         "cache.py","identity.py")
         },
         "fold_hash":bases["fold_hash"],
         "i5_sha256":bases["I5_oof_sha256"],
