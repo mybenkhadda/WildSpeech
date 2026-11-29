@@ -246,6 +246,113 @@ def restore_from_local(parts,restore_root,expected_index=None,progress_every=50,
             "root":str(root)}
 
 
+
+
+
+def rebuild_consolidated_from_backup(cache_dir, restore_root,
+                                     expected_clips=24518, expected_pairs=512):
+    """Recreate the exact clip feature inventory from verified archived shards.
+
+    Use this only when the ZIP's consolidated Parquet itself is incomplete.
+    The original consolidated artifact is retained with a PRIVATE audit name.
+    No NPZ tensors are extracted; individual Parquet shards are read in memory
+    directly from each authenticated, SHA-verified backup ZIP.
+    """
+    import hashlib
+    import io
+    import pandas as pd
+
+    folder=Path(cache_dir)
+    root=Path(restore_root)
+    indexes=sorted(folder.glob("M87_COMPLETE_*_INDEX.json"))
+    if len(indexes)!=1:
+        raise RuntimeError("Rebuild requires exactly one M8.7 backup index")
+    index=json.loads(indexes[0].read_text())
+    if index.get("format")!="wildspeech-m87-complete-index-v1":
+        raise RuntimeError("Invalid indexed source for feature reconstruction")
+    frames=[]
+    filenames=set()
+    seen_uids=set()
+    sources=[]
+    for part_info in index["parts"]:
+        part=folder/part_info["file"]
+        if not part.is_file() or part.stat().st_size!=int(part_info["size"]):
+            raise FileNotFoundError(f"Archive part missing or incomplete: {part}")
+        if sha256_file(part)!=part_info["sha256"]:
+            raise RuntimeError(f"Archive part checksum mismatch: {part}")
+        with zipfile.ZipFile(part) as z:
+            entries=json.loads(z.read("M87_PART_MANIFEST.json"))["files"]
+            for entry in entries:
+                rel=Path(entry["path"])
+                if not (len(rel.parts)>=4 and
+                        rel.parts[:3]==("WildSpeech_M87","speech","shards") and
+                        rel.name.endswith("_phonetic.parquet")):
+                    continue
+                if rel.name in filenames:
+                    raise RuntimeError("Duplicate archived Parquet shard name")
+                filenames.add(rel.name)
+                blob=z.read(entry["path"])
+                if len(blob)!=int(entry["size"]) or (
+                    hashlib.sha256(blob).hexdigest()!=entry["sha256"]
+                ):
+                    raise RuntimeError(f"Corrupt archived feature shard: {rel}")
+                df=pd.read_parquet(io.BytesIO(blob))
+                if not {"uid","split","subject_id","task","status"}.issubset(df):
+                    raise RuntimeError(f"Archived shard columns invalid: {rel}")
+                uids=set(df.uid.astype(str))
+                if len(uids)!=len(df) or uids & seen_uids:
+                    raise RuntimeError(f"Duplicate clip UIDs across archived shards: {rel}")
+                seen_uids.update(uids)
+                frames.append(df)
+                sources.append({"filename":rel.name,"rows":len(df),"sha256":entry["sha256"]})
+                if len(frames)%50==0:
+                    print(f"[M88 repair] Read {len(frames)} verified Parquet shards "
+                          f"({len(seen_uids)} unique clips)",flush=True)
+    if expected_pairs is not None and len(frames)!=int(expected_pairs):
+        raise RuntimeError(f"Backup has {len(frames)} Parquet shards; expected "
+                           f"{expected_pairs}. Do NOT infer missing audio features.")
+    if not frames:
+        raise FileNotFoundError("No Parquet shards in verified processed backup")
+    combined=pd.concat(frames,ignore_index=True)
+    if len(combined)!=int(expected_clips) or combined.uid.isna().any() or (
+        combined.uid.duplicated().any()
+    ):
+        raise RuntimeError(
+            f"Archived shards contain {len(combined)} clips, expected "
+            f"{expected_clips}. This backup does not contain a complete M8.7 "
+            "inventory; re-export the missing results from the original Kaggle run."
+        )
+    output=root/"WildSpeech_M87"/"speech"/"features"/"phonetic_clip_features_PRIVATE.parquet"
+    output.parent.mkdir(parents=True,exist_ok=True)
+    retained=None
+    if output.exists():
+        retained=output.with_name("M88_ARCHIVED_CONSOLIDATED_ORIGINAL_PRIVATE.parquet")
+        if retained.exists():
+            if sha256_file(retained)!=sha256_file(output):
+                raise FileExistsError("Recovery output has a conflicting retained source")
+        else:
+            shutil.copy2(output,retained)
+    tmp=output.with_name(output.name+".rebuilding")
+    try:
+        combined.to_parquet(tmp,index=False,compression="zstd")
+        import pyarrow.parquet as pq
+        if pq.read_metadata(tmp).num_rows!=expected_clips:
+            raise RuntimeError("Rebuilt features failed Parquet metadata validation")
+        os.replace(tmp,output)
+    finally:
+        tmp.unlink(missing_ok=True)
+    result={"method":"verified_archived_shard_consolidation",
+            "n_clips":len(combined),"n_shards":len(frames),
+            "source_backup_index":indexes[0].name,
+            "feature_sha256":sha256_file(output),
+            "retained_original":str(retained) if retained else None,
+            "shards":sources}
+    audit=output.with_name("M88_REBUILD_AUDIT_PRIVATE.json")
+    audit.write_text(json.dumps(result,indent=2),encoding="utf-8")
+    print(f"[M88 repair] Rebuilt complete {len(combined)}-clip model-ready table "
+          f"from {len(frames)} archive shards.",flush=True)
+    return result
+
 def restore_from_private_zenodo(draft_id,token,cache_dir,restore_root,
                                 profile="full"):
     """Authenticated Zenodo deposition download; NEVER publish the draft."""
