@@ -133,6 +133,13 @@ def evaluate(data_root,phase0_root,m86_root,cache_root,output_root,
         raise RuntimeError("Official FULL requires exactly 100 frozen folds")
     y=data.labels.to_numpy(float);ids=data.ids
     source_anchors={
+        # Do not silently mix checkpoints produced by different teacher,
+        # pooling or outcome implementations when source is upgraded.
+        "m88_engine_sources_sha256": {
+            name: sha256_file(Path(__file__).parent / name)
+            for name in ("runner.py","model.py","teachers.py","pooling.py",
+                         "evidence.py","gpu_ridge.py","contracts.py")
+        },
         "fold_hash":bases["fold_hash"],
         "i5_sha256":bases["I5_oof_sha256"],
         "cache_fingerprint":cache_info["fingerprint"],
@@ -246,8 +253,20 @@ def evaluate(data_root,phase0_root,m86_root,cache_root,output_root,
     pd.DataFrame(results).to_csv(out/"model_metrics.csv",index=False)
     from .report import create_report
     create_report(out,results,comparisons,quality,fold_rows)
+    research=None
+    if config.mode=="FULL":
+        # I4 is an additional read-only comparator, never refitted.
+        i4_path=Path(bases["I4_oof_path"])
+        if sha256_file(i4_path)!=bases["I4_oof_sha256"]:
+            raise RuntimeError("Frozen I4 benchmark changed during FULL run")
+        i4=pd.read_parquet(i4_path)
+        from .full_research import full_research_atlas
+        research=full_research_atlas(out,data,folds,i5,i4,all_oof,
+                                     frame,comparisons,quality)
+        print("[M88] FULL science atlas:",research["files"],flush=True)
     return {"output":str(out),"mode":config.mode,"metrics":results,
-            "comparisons":comparisons,"views":views,"quality":quality}
+            "comparisons":comparisons,"views":views,"quality":quality,
+            "research":research}
 
 
 def make_submission(data_root,phase0_root,m86_root,cache_root,output_root,
