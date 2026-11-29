@@ -18,6 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 phonetic = ["torch>=2.2", "transformers>=4.44,<5", "eng-to-ipa>=0.0.2"]
 m87 = ["torch>=2.6", "transformers==4.57.6", "librosa>=0.10", "huggingface-hub>=0.25", "silero-vad>=6.0", "eng-to-ipa>=0.0.2"]
+m88 = ["requests>=2.31", "pyarrow>=14", "scikit-learn>=1.3", "tabulate>=0.9"]
 m87-word = ["qwen-asr>=0.0.6"]  # optional; use a separate compatible environment if needed
 test = ["pytest>=7.4"]
 
@@ -33,6 +34,7 @@ wildspeech-m84 = "wildspeech_m84.runner:cli"
 wildspeech-m85 = "wildspeech_m85.experiments:cli"
 wildspeech-m86 = "wildspeech_m86.experiments:cli"
 wildspeech-m87 = "wildspeech_m87.cli:main"
+wildspeech-m88 = "wildspeech_m88.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
