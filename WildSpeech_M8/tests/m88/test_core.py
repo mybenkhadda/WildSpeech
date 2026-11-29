@@ -80,6 +80,47 @@ class TestM88(unittest.TestCase):
         altered=va.copy();altered["item_score"]=1.0
         with self.assertRaises(RuntimeError):clip_teacher_predictions(tr,altered,self.views,k=3)
 
+    def test_missing_train_item_scores_are_crossfitted(self):
+        # Real M8.8 outer folds can have unscored training audio clips.
+        # Such clips still need subject-independent out-of-fold predictions.
+        d=self.frame.copy()
+        ids=sorted(d.subject_id.unique())
+        train=d[d.subject_id.isin(ids[:40])].copy()
+        val=d[d.subject_id.isin(ids[40:])].copy()
+        val["item_score"]=np.nan
+        first_student=ids[0]
+        train.loc[train.subject_id.eq(first_student),"item_score"]=np.nan
+        train.loc[train.uid.str.endswith("_1"),"item_score"]=np.nan
+        self.assertGreater(train.item_score.isna().sum(),0)
+        result,holdout=clip_teacher_predictions(train,val,self.views,k=3)
+        for col in ("p_screen","p_fusion","innov_fusion"):
+            self.assertTrue(np.isfinite(result[col]).all(),col)
+            self.assertTrue(np.isfinite(holdout[col]).all(),col)
+        # A student's label changes cannot influence that student's own OOF
+        # speech predictions, even for unscored clips.
+        target=ids[2]
+        before=result.loc[result.subject_id.eq(target),"p_fusion"].to_numpy()
+        changed=train.copy()
+        mask=changed.subject_id.eq(target) & changed.item_score.notna()
+        changed.loc[mask,"item_score"]=1.0-changed.loc[mask,"item_score"]
+        after,_=clip_teacher_predictions(changed,val,self.views,k=3)
+        actual=after.loc[after.subject_id.eq(target),"p_fusion"].to_numpy()
+        np.testing.assert_allclose(actual,before,rtol=0,atol=1e-12)
+
+    def test_all_unscored_task_returns_safe_prior(self):
+        d=self.frame.copy()
+        ids=sorted(d.subject_id.unique())
+        train=d[d.subject_id.isin(ids[:40])].copy()
+        val=d[d.subject_id.isin(ids[40:])].copy()
+        val["item_score"]=np.nan
+        train.loc[train.task.eq("deletion"),"item_score"]=np.nan
+        a,b=clip_teacher_predictions(train,val,self.views,k=3)
+        for out in (a,b):
+            z=out.loc[out.task.eq("deletion")]
+            self.assertTrue(np.isfinite(z[["p_screen","p_fusion","innov_fusion"]]).all().all())
+            self.assertTrue(np.allclose(z.p_screen,0.5))
+            self.assertTrue(np.allclose(z.p_fusion,0.5))
+
     def test_pooling_deterministic_and_arm_schema(self):
         d=self.frame
         ids=sorted(d.subject_id.unique())
@@ -108,6 +149,7 @@ class TestM88(unittest.TestCase):
             d=self.frame
             ids=sorted(d.subject_id.unique())
             tr=d[d.subject_id.isin(ids[:40])].copy()
+            tr.loc[tr.subject_id.eq(ids[0]),"item_score"]=np.nan
             va=d[d.subject_id.isin(ids[40:])].copy();va["item_score"]=np.nan
             mt=pd.DataFrame(index=pd.Index(ids[:40],name="subject_id"))
             mv=pd.DataFrame(index=pd.Index(ids[40:],name="subject_id"))
