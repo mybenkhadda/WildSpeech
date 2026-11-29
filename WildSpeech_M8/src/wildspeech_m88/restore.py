@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import zipfile
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 import requests
@@ -18,6 +19,79 @@ ALLOWED_ROOTS={"WildSpeech_M87","M87_DEEP_EDA","M87_RESEARCH_EXPORT",
                "M87_DEEP_EDA_ARCHIVE_ONLY","M87_RESEARCH_EXPORT_ARCHIVE_ONLY"}
 
 
+def processed_cache_status(cache_root, expected_clips=24518,
+                           expected_pairs=512):
+    """Fast, read-only M8.7 archive completeness test for this pinned backup.
+
+    Unlike an extraction manifest alone, checks consolidated feature-row
+    count, all paired NPZ/Parquet shards, and the pinned model revision.
+    It does NOT replace SHA verification performed during archive extraction
+    or the strict UID/full-fold checks in M8.8 preflight.
+    """
+    root=Path(cache_root)
+    manifest=root/"manifests"/"extraction.json"
+    consolidated=root/"features"/"phonetic_clip_features_PRIVATE.parquet"
+    shards=root/"shards"
+    a={p.stem.removesuffix("_phonetic") for p in shards.glob("*_phonetic.parquet")}
+    b={p.stem.removesuffix("_phonetic") for p in shards.glob("*_phonetic.npz")}
+    state={
+        "ready":False,"manifest":manifest.is_file(),
+        "consolidated":consolidated.is_file(),
+        "parquet_shards":len(a),"npz_shards":len(b),
+        "missing_npz":len(a-b),"missing_parquet":len(b-a),
+        "expected_clips":expected_clips,"expected_pairs":expected_pairs,
+    }
+    if not manifest.is_file() or not consolidated.is_file() or a!=b:
+        return state
+    if expected_pairs is not None and len(a)!=int(expected_pairs):
+        return state
+    try:
+        doc=json.loads(manifest.read_text())
+        if not doc.get("fingerprint") or not doc.get("resolved_phonetic_revision"):
+            return state
+        if expected_clips is not None and int(doc.get("expected",-1))!=int(expected_clips):
+            return state
+        import pyarrow.parquet as pq
+        n=int(pq.read_metadata(consolidated).num_rows)
+        state["feature_rows"]=n
+        if expected_clips is not None and n!=int(expected_clips):
+            return state
+    except Exception as exc:
+        state["error"]=type(exc).__name__+": "+str(exc)[:300]
+        return state
+    state["ready"]=True
+    return state
+
+
+def restore_cached_private_backup(cache_dir,restore_root,expected_draft_id=24639750):
+    """Recover locally downloaded ZIP plus index; never needs Zenodo token.
+
+    Returns None when no COMPLETE local archive is present. All part hashes
+    and member checksums are verified by restore_from_local.
+    """
+    cache_dir=Path(cache_dir)
+    indices=sorted(cache_dir.glob("M87_COMPLETE_*_INDEX.json"))
+    if not indices:
+        return None
+    if len(indices)!=1:
+        raise RuntimeError("Multiple cached M8.7 backup indices; choose one explicitly")
+    index=json.loads(indices[0].read_text())
+    if index.get("format")!="wildspeech-m87-complete-index-v1":
+        raise RuntimeError("Invalid cached backup index format")
+    if index.get("zenodo_draft_id") not in (None,int(expected_draft_id)):
+        raise RuntimeError("Cached M8.7 index refers to another Zenodo draft")
+    parts=[cache_dir/entry["file"] for entry in index["parts"]]
+    missing=[p.name for p in parts if not p.is_file()]
+    if missing:
+        print("[M88 restore] Local ZIP parts still missing:",missing,flush=True)
+        return None
+    print("[M88 restore] Reusing existing local ZIP archive; no Zenodo download.",
+          flush=True)
+    return restore_from_local(parts,restore_root,expected_index=index)
+
+
+
+
 def _url(url):
     p=urlparse(url)
     if p.scheme!="https" or p.hostname not in ("zenodo.org","www.zenodo.org"):
@@ -26,25 +100,60 @@ def _url(url):
 
 
 def _download(session, url, dest, checksum):
+    """Download with bounded progress messages; resume supported HTTP ranges."""
     dest=Path(dest);dest.parent.mkdir(parents=True,exist_ok=True)
     if dest.is_file():
-        if sha256_file(dest)==checksum:return dest
+        print(f"[M88 restore] Checking cached ZIP: {dest.name}",flush=True)
+        if sha256_file(dest)==checksum:
+            print("[M88 restore] ZIP already cached and verified.",flush=True)
+            return dest
         raise RuntimeError(f"Local downloaded archive mismatch: {dest}")
     tmp=dest.with_name(dest.name+".partial")
-    try:
-        with session.get(_url(url),stream=True,timeout=(30,1800),allow_redirects=False) as r:
-            r.raise_for_status()
-            with tmp.open("wb") as out:
-                for chunk in r.iter_content(chunk_size=8<<20):
-                    if chunk:out.write(chunk)
-        if sha256_file(tmp)!=checksum:
-            raise RuntimeError(f"Archive SHA-256 mismatch: {dest.name}")
-        os.replace(tmp,dest)
-    finally:tmp.unlink(missing_ok=True)
+    resume=tmp.stat().st_size if tmp.is_file() else 0
+    headers={"Range":f"bytes={resume}-"} if resume else {}
+    with session.get(_url(url),stream=True,timeout=(30,1800),
+                     allow_redirects=False,headers=headers) as r:
+        r.raise_for_status()
+        if r.status_code==206:
+            cr=r.headers.get("Content-Range","")
+            if not cr.startswith(f"bytes {resume}-"):
+                raise RuntimeError("Zenodo returned an inconsistent resume range")
+            mode="ab"
+            print(f"[M88 restore] Continuing download from {resume/(1024**2):.0f} MiB",
+                  flush=True)
+        elif r.status_code==200:
+            mode="wb"
+            resume=0
+            print(f"[M88 restore] Downloading {dest.name} ...",flush=True)
+        else:
+            raise RuntimeError(f"Unexpected download status {r.status_code}")
+        transferred=resume
+        start=last=time.monotonic()
+        last_bytes=transferred
+        with tmp.open(mode) as out:
+            for chunk in r.iter_content(chunk_size=8<<20):
+                if not chunk:continue
+                out.write(chunk)
+                transferred+=len(chunk)
+                now=time.monotonic()
+                if now-last>=8:
+                    delta=transferred-last_bytes
+                    speed=delta/max(now-last,1e-3)/(1024**2)
+                    print(f"[M88 restore] Received {transferred/(1024**2):.1f} MiB "
+                          f"({speed:.1f} MiB/s recent)",flush=True)
+                    last=now;last_bytes=transferred
+    print(f"[M88 restore] Verifying downloaded ZIP ({transferred/(1024**2):.1f} MiB)...",
+          flush=True)
+    if sha256_file(tmp)!=checksum:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"Archive SHA-256 mismatch: {dest.name}")
+    os.replace(tmp,dest)
+    print(f"[M88 restore] ZIP SHA verified in {time.monotonic()-start:.1f}s",
+          flush=True)
     return dest
 
 
-def restore_from_local(parts,restore_root,expected_index=None):
+def restore_from_local(parts,restore_root,expected_index=None,progress_every=50):
     """Verify M87 v1 archive parts and restore idempotently; no overwrite.
 
     Before extraction, audit complete part enumeration and all ZIP member
@@ -69,8 +178,11 @@ def restore_from_local(parts,restore_root,expected_index=None):
         if len(stamps)!=1:raise RuntimeError("Mixed M8.7 backups detected")
     root.mkdir(parents=True,exist_ok=True)
     n_restored=n_same=0
+    started=time.monotonic()
     manifests=[]
     for part in parts:
+        print(f"[M88 restore] Extracting/verifying {part.name} "+
+              "to mounted storage; Google Drive may be slow...",flush=True)
         with zipfile.ZipFile(part) as z:
             m=json.loads(z.read("M87_PART_MANIFEST.json"))
             if m.get("format")!="wildspeech-m87-complete-v1" or m.get("contains_raw_audio") is not False:
@@ -80,7 +192,11 @@ def restore_from_local(parts,restore_root,expected_index=None):
             actual=set(z.namelist())-{"M87_PART_MANIFEST.json"}
             if listed!=actual:raise RuntimeError(f"Unlisted ZIP members: {part}")
             manifests.append(m)
-            for entry in m["files"]:
+            for i,entry in enumerate(m["files"],start=1):
+                if progress_every and (i==1 or i%progress_every==0):
+                    print(f"[M88 restore] Files {i}/{len(m['files'])}; "+
+                          f"written={n_restored}, identical={n_same}; "+
+                          f"elapsed={time.monotonic()-started:.0f}s",flush=True)
                 rel=Path(entry["path"])
                 if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] not in ALLOWED_ROOTS:
                     raise RuntimeError(f"Unsafe backup archive path: {rel}")
@@ -100,6 +216,8 @@ def restore_from_local(parts,restore_root,expected_index=None):
                     os.replace(tmp,dest)
                     n_restored+=1
                 finally:tmp.unlink(missing_ok=True)
+    print(f"[M88 restore] COMPLETE: written={n_restored}, "+
+          f"identical={n_same}, {time.monotonic()-started:.0f}s",flush=True)
     return {"restored":n_restored,"same":n_same,
             "total_manifest_files":sum(len(x["files"]) for x in manifests),
             "root":str(root)}
@@ -107,8 +225,10 @@ def restore_from_local(parts,restore_root,expected_index=None):
 
 def restore_from_private_zenodo(draft_id,token,cache_dir,restore_root):
     """Authenticated Zenodo deposition download; NEVER publish the draft."""
-    if not token:raise ValueError("Zenodo private draft requires API token")
     ident=int(draft_id)
+    local=restore_cached_private_backup(cache_dir,restore_root,expected_draft_id=ident)
+    if local is not None:return local
+    if not token:raise ValueError("Zenodo private draft requires API token")
     with requests.Session() as session:
         session.headers.update({"Authorization":"Bearer "+token.strip(),
                                 "User-Agent":"WildSpeech-M88-private-restore/1.0"})
