@@ -3,10 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupKFold
-from sklearn.pipeline import make_pipeline
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import Ridge
+from .gpu_ridge import ridge_model
 from .contracts import TASKS
 
 VIEWS=("nuisance","wavlm_plus_free","mapped","sentence","fusion")
@@ -42,13 +39,11 @@ def _screen_matrix(frame, training_columns=None):
     return raw.reindex(columns=training_columns,fill_value=0)
 
 
-def _regressor(alpha):
-    return make_pipeline(SimpleImputer(strategy="constant",fill_value=0,keep_empty_features=True,
-                                       add_indicator=True),
-                         StandardScaler(),Ridge(alpha=float(alpha)))
+def _regressor(alpha, training_device="cpu"):
+    return ridge_model(alpha,training_device,solver="auto")
 
 
-def _predict_model(train,val,view,views,alpha):
+def _predict_model(train,val,view,views,alpha,training_device="cpu"):
     if view=="screen":
         xt=_screen_matrix(train); xv=_screen_matrix(val,xt.columns)
     else:
@@ -60,12 +55,12 @@ def _predict_model(train,val,view,views,alpha):
         return np.full(len(val),float(np.clip(np.nanmean(y),.01,.99)) if mask.any() else .5)
     if np.std(y[mask])<1e-8:
         return np.full(len(val),float(np.clip(np.mean(y[mask]),.01,.99)))
-    model=_regressor(alpha)
+    model=_regressor(alpha,training_device)
     model.fit(xt.iloc[mask],y[mask])
     return np.clip(model.predict(xv),.01,.99)
 
 
-def _group_oof(train, view, views, alpha, k):
+def _group_oof(train, view, views, alpha, k, training_device="cpu"):
     # Official training clips may be unscored (item_score=NaN). They still
     # require speech-based out-of-fold predictions for student aggregation.
     # Fit _predict_model only on scored rows in its training split, but keep
@@ -79,12 +74,12 @@ def _group_oof(train, view, views, alpha, k):
     for ix_tr,ix_va in GroupKFold(n_splits=folds).split(train,groups=groups):
         if set(groups[ix_tr]) & set(groups[ix_va]):
             raise AssertionError("Clip teacher subject-group leakage")
-        result[ix_va]=_predict_model(train.iloc[ix_tr],train.iloc[ix_va],view,views,alpha)
+        result[ix_va]=_predict_model(train.iloc[ix_tr],train.iloc[ix_va],view,views,alpha,training_device)
     if not np.isfinite(result).all(): raise RuntimeError("Incomplete clip teacher OOF")
     return result
 
 
-def clip_teacher_predictions(train,val,views,alpha=20,k=3):
+def clip_teacher_predictions(train,val,views,alpha=20,k=3,training_device="cpu"):
     """All training clip predictions are subject-OOF, valid/test are held-out.
 
     Inputs are already task-restricted or task views can differ by task.
@@ -110,9 +105,9 @@ def clip_teacher_predictions(train,val,views,alpha=20,k=3):
             if a.subject_id.nunique()<2:
                 raise RuntimeError(f"Cannot cross-fit item teachers for {task}")
             if not b.empty:
-                vb=_predict_model(a,b,view,views,alpha)
+                vb=_predict_model(a,b,view,views,alpha,training_device)
                 va.loc[b.index,"p_"+view]=vb
-            tr.loc[a.index,"p_"+view]=_group_oof(a,view,views,alpha,k)
+            tr.loc[a.index,"p_"+view]=_group_oof(a,view,views,alpha,k,training_device)
     for target in (tr,va):
         # clip log-odds to avoid extreme values from near-0/1 estimates.
         ps=np.clip(pd.to_numeric(target["p_screen"],errors="coerce"),.02,.98)
