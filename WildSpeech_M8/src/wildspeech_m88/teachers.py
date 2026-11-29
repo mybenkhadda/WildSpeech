@@ -66,10 +66,11 @@ def _predict_model(train,val,view,views,alpha):
 
 
 def _group_oof(train, view, views, alpha, k):
-    y=pd.to_numeric(train.item_score,errors="coerce")
-    good=train[y.notna()].copy()
-    if len(good)!=len(train):
-        raise ValueError("Teacher training rows must have observed scores")
+    # Official training clips may be unscored (item_score=NaN). They still
+    # require speech-based out-of-fold predictions for student aggregation.
+    # Fit _predict_model only on scored rows in its training split, but keep
+    # ALL clips in GroupKFold. This guarantees no student's item scores
+    # influence predictions of their own scored OR unscored clips.
     groups=train.subject_id.astype(str).to_numpy()
     n=int(pd.Series(groups).nunique())
     if n<2: raise RuntimeError("Not enough subjects for cross-fitted teacher")
