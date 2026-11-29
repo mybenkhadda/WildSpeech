@@ -1,47 +1,62 @@
-# M8.8 PHONO-FUSION — GPU training
+# WildSpeech M8.8 — FULL-only CUDA experiment and scientific atlas
 
-**Implemented (not yet executed on the user's T4).** GPU training is opt-in in the CLI, enabled by default in the Colab master notebook.
+The M8.8 master notebook now runs **FULL by default**: 100 immutable M8.4 outer folds, including 50 student-disjoint and 50 school-disjoint matched comparisons. There is no SCREEN section in this notebook.
 
-## What runs on CUDA
+## Execute in order
 
-`training_device="cuda"` routes these **Ridge** fits to `torch.linalg.solve` on the selected GPU:
+1. Open [WILDSPEECH_M88_PHONOFUSION_MASTER.ipynb](../notebooks/WILDSPEECH_M88_PHONOFUSION_MASTER.ipynb) using Google Colab, connected to your Google Drive and original M8.4/M8.6 frozen references.
+2. Select **Runtime → Change runtime type → T4 GPU** and restart. Begin at Section 00.
+3. Source setup always pulls branch **m87-kaggle-gpu-drive**. It stops if updated code was already imported in the same runtime; restart rather than mixing module versions.
+4. Restore/check the 1.02 GiB privately archived M8.7 processed cache, Zenodo draft **24639750**. No audio TAR or speech model re-inference.
+5. Validate the exact official input CSVs and ASR cache, produce manual IPA review and localization QA sheet. Manually unreviewed child windows are **not** trusted.
+6. Run Section 04B pre-FULL software suite: synthetic full-atlas, cross-fitted item teacher, device-specific regression tests, student label isolation.
+7. Execute Section 05 with `M88Config(mode="FULL",arms=ARMS,training_device="cuda",allow_unreviewed_child=False)`. This runs all nine arms over the exact original 100 frozen folds. Completed valid checkpoints are reused on restart.
+8. After FULL finishes, Sections 06–08 inspect/export the **FULL research atlas** and do not retrain models.
+9. Section 09 optionally generates a submission **only when** the original predeclared FULL scientific gates and nuisance control pass.
 
-- Student-grouped cross-fitted **task/item teacher** models for all five speech evidence views plus the screening expectation;
-- Held-out item-teacher predictions fitted on the corresponding outer-training students;
-- Inner-OOF M8.6-style outcome baseline Ridge (note: this recomputed baseline is not the frozen anchor);
-- Outer-train outcome Ridge and task-wise residual correction heads (C0, E1–E8);
-- Optional final held-out student prediction path, **only** after FULL scientific gates are met.
+### Storage
 
-`gpu_ridge.CUDARidge` keeps **SimpleImputer(add_indicator=True, keep_empty_features=True) + StandardScaler** fitted on each training split only. It then uses a centered, regularized float32 Torch solve on GPU (primal when n≥p, dual when n<p) with unpenalized intercept. Prediction and small-matrix preprocessing are on CPU.
+- Complete ASR cache: `MyDrive/WildSpeech_M87_ACCESS/WildSpeech_M87/speech`
+- FULL CUDA output: `MyDrive/WildSpeech_M87_ACCESS/WildSpeech_M88/PHONOFUSION/full_cuda_research_v2`
+- Research tables: `full_cuda_research_v2/research/tables`
+- Research figures: `full_cuda_research_v2/research/figures`
+- Scientific report: `full_cuda_research_v2/research/M88_FULL_SCIENCE_REPORT.md`
+- Private portable research ZIP: `MyDrive/WildSpeech_M87_ACCESS/WildSpeech_M88/PHONOFUSION/M88_FULL_RESEARCH_ATLAS_cuda.zip`
 
-**Not GPU-accelerated:** reading 24,518-row Parquet, M8.6 item/IRT/Rasch feature engineering, prompt grouping, WavLM PCA/KMeans and final plotting. Colab T4 GPU does not guarantee shorter end-to-end time; benchmark the actual SCREEN run rather than assuming it is faster. The GPU does **not** rerun WavLM or Qwen ASR.
+**Checkpoint security:** the FULL runner fingerprints the original folds, baseline OOF SHA, ASR cache fingerprint, QA/word/target sources, CPU/GPU training config and critical M8.8 Python source files. It will refuse to mix fold checkpoints computed under different contracts.
 
-## Execute in Colab
+### FULL research atlas (computed only from real saved OOF predictions)
 
-1. Open the latest [M88 master notebook](../notebooks/WILDSPEECH_M88_PHONOFUSION_MASTER.ipynb) on GitHub.
-2. Select **Runtime → Change runtime type → T4 GPU**.
-3. Restart session and run from **Section 00**. The notebook automatically pulls `m87-kaggle-gpu-drive`.
-4. `USE_GPU_TRAINING=True` creates `M88Config(training_device="cuda")` for SCREEN, FULL and final evaluation.
-5. SCREEN writes to `WildSpeech_M88/PHONOFUSION/screen_cuda_v1/`, FULL to `full_cuda_v1/`. CPU and CUDA checkpoints are deliberately **not interchangeable**.
-6. Check `training_report()`: `cuda_ridge_fits > 0` confirms CUDA training occurred. See `gpu`, `peak_cuda_allocated_mib` and `cuda_fit_seconds`.
-7. Only after SCREEN and all QA/fold checks should you opt in to FULL.
+1. **Outcome reference:** matched I4, I5, C0, E1–E8 student/school repeated pooled R², RMSE and MAE.
+2. **Paired generalization:** per-fold uplift heatmaps for 50 student and 50 school folds, across-repeat stability, registered paired corrected-t and school/instrument veto decisions.
+3. **Error mechanisms:** fixed illustrative E7 challenger vs frozen I5, baseline-score strata, per-student absolute/squared error gains, worst-school and instrument deviations (private files).
+4. **Representation validity:** task-wise target mappings, word ASR trusted fraction, localization ambiguity, and descriptive training-only feature-to-item-score associations with approximate student/prompt residualization.
+5. **Complementarity:** across-arm OOF prediction correlation and residual-error correlation on one held-out repeat.
+6. **Decision matrix and report:** registered promotion status, nuisance-only control gains, school generalization gap, and private scientific report with explicit caveats.
 
-The notebook deliberately errors if GPU is requested but PyTorch CUDA is unavailable. Set `USE_GPU_TRAINING=False` to revert to the original sklearn CPU models. To run via command line:
+Outputs are private. Section 08 ZIP includes reports/figures/tables, *not* the original large NPZ cache (already backed up separately).
+
+## GPU coverage and limitations
+
+CUDA PyTorch Ridge accelerates student-grouped cross-fitted item teacher fits, inner-OOF Ridge, outer Ridge and task-specific residual corrections. It does not accelerate item/Rasch feature building, prompt aggregation, clustering or plots. Float32 CUDA numerical results are comparable but not guaranteed bit-identical to sklearn CPU. If the GPU backend is unavailable, this notebook fails clearly instead of silently falling back.
+
+A GPU is not necessarily faster end-to-end for such small tabular fits; use telemetry to determine the share of time spent in Ridge.
+
+## Scientific safety
+
+- FULL outcome prediction, **not** clip correctness, determines success.
+- Training item scores may be missing; unscored clips still receive student-OoF teacher predictions.
+- Neither test students' outcomes nor held-out item scores are used to fit models.
+- Qwen/phonetic-target interpretation is conditional on actual validated availability; when trusted word fraction is zero, E3 cannot be claimed as a Qwen improvement.
+- Repeated outer folds are correlated; plots do not establish independent statistical replications.
+- Low-CV-risk subgroups are descriptive and must not become a new hyperparameter-selection set.
+- School-disjoint generalization and nuisance-control uplift are required for promotion. An unexpected positive SCREEN number is irrelevant because this notebook does not run SCREEN.
+- **No real M8.8 FULL improvement is claimed until the user's run finishes.**
+
+## Running regression tests independently
 
 ```bash
-python -m wildspeech_m88.cli \
-  --data-root /path/to/six_official_csvs \
-  --phase0-root /path/to/frozen/phase0 \
-  --m86-root /path/to/m86/m0pp/full \
-  --cache-root /path/to/WildSpeech_M87/speech \
-  --output-root /path/to/WildSpeech_M88/PHONOFUSION/screen_cuda_v1 \
-  --mode SCREEN --train-device cuda
+python -m unittest discover -s WildSpeech_M8/tests/m88 -p "test_*.py" -v
 ```
 
-## Scientific and reproducibility constraints
-
-- GPU float32 Ridge results can differ slightly from sklearn CPU's float64 solvers. Treat CPU/CUDA as distinct experimental configurations; do not merge their checkpoints.
-- Inner/outer splitting, student-label exclusion and frozen I5 OOF anchors are unchanged. GPU is only a numerical training backend.
-- Training/test feature scaling and imputation remain train-fold-fitted.
-- Never infer a leaderboard gain from an unexecuted GPU run. Real T4 execution and paired frozen-fold evaluation are still required.
-- 9 core synthetic M8.8 tests passed locally with CPU fallback. Torch Ridge sklearn parity tested on multiple primal/dual designs with missing values, errors below 1e-4. Actual CUDA execution is not tested in the local CPU-only environment.
+This includes synthetic 100-fold research atlas checks, CUDA Ridge parity, cross-fitted item teacher cases with missing score values, and restoration/QA tests. The new FULL research tests have been authored; they still need to be executed in a real supported environment before claiming all tests pass.
