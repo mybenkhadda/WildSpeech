@@ -482,3 +482,68 @@ def load_full_dashboard(output_root):
         display(Markdown("### "+path.stem.replace("_"," ")))
         display(Image(filename=str(path)))
     return summary
+
+
+def rebuild_full_research_atlas(data_root, phase0_root, m86_root,
+                                cache_root, output_root):
+    """Regenerate private FULL analytics from saved OOF, without training.
+
+    Verifies the baseline, cache fingerprint and model-run provenance before
+    allowing historical OOF to be interpreted. Does not regenerate any folds.
+    """
+    from .runner import preflight, prepare
+    from .cache import sha256_file
+    root=Path(output_root)
+    report_path=root/"results.json"
+    if not report_path.is_file():
+        raise FileNotFoundError("Complete FULL results.json before rebuilding atlas")
+    saved=json.loads(report_path.read_text())
+    if saved.get("mode")!="FULL":
+        raise RuntimeError("No research atlas from SCREEN/SMOKE")
+    data,folds,inventory,bases,i5,cache,info=preflight(
+        data_root,phase0_root,m86_root,cache_root,official=True)
+    anchors=saved.get("anchors",{})
+    for key,actual in (
+        ("fold_hash",bases["fold_hash"]),
+        ("i5_sha256",bases["I5_oof_sha256"]),
+        ("cache_fingerprint",info["fingerprint"]),
+        ("inventory_sha256",bases["inventory_sha256"]),
+    ):
+        if anchors.get(key)!=actual:
+            raise RuntimeError(f"Research source changed: {key}")
+    paths={
+        "phonetic_feature_sha256":Path(cache_root)/"features"/
+                                  "phonetic_clip_features_PRIVATE.parquet",
+        "word_asr_sha256":Path(cache_root)/"features"/"word_asr_PRIVATE.parquet",
+        "human_qa_sha256":root.parent/"qa"/
+                          "M88_MANUAL_LOCALIZATION_QA_PRIVATE.csv",
+        "offline_target_sha256":root.parent/"p01"/
+                                 "rescored_mapped_phone_PRIVATE.parquet",
+    }
+    for key,path in paths.items():
+        actual=sha256_file(path) if path.is_file() else None
+        if anchors.get(key)!=actual:
+            raise RuntimeError(f"FULL artifacts have changed since training: {key}")
+    from .qa import human_qa_status
+    review=human_qa_status(paths["human_qa_sha256"])
+    frame,_,quality=prepare(
+        data,inventory,cache,
+        saved["config"].get("allow_unreviewed_child",False),
+        human_qa_pass=review.get("status")=="PASS",
+        offline_rescored=paths["offline_target_sha256"],
+    )
+    quality["human_review"]=review
+    arms=tuple(saved["config"]["arms"])
+    candidates={}
+    for arm in arms:
+        path=root/"runs"/arm/"oof_predictions_PRIVATE.parquet"
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing saved FULL OOF for {arm}: {path}")
+        candidates[arm]=pd.read_parquet(path)
+    i4_path=Path(bases["I4_oof_path"])
+    if sha256_file(i4_path)!=bases["I4_oof_sha256"]:
+        raise RuntimeError("I4 anchor changed")
+    i4=pd.read_parquet(i4_path)
+    return full_research_atlas(
+        root,data,folds,i5,i4,candidates,frame,
+        saved.get("comparisons",[]),quality)
