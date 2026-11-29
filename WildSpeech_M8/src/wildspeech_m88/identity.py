@@ -142,3 +142,56 @@ def strict_identity_reconciliation(cache, inventory, allow_prefix_alias=False):
     info["mapping"]="VERIFIED_FILENAME_DIRECTORY_ALIAS"
     info["rekeyed"]=int(sum(k!=v for k,v in mapping.items()))
     return result,info
+
+
+def choose_official_csv_source(candidates, cache, allow_verified_alias=True):
+    """Choose a complete six-CSV source only after validating against M8.7.
+
+    Prefer exact UID parity, then proven directory-only filename aliases.
+    Refuse simultaneous matching CSV bundles with different file contents:
+    alternative ground-truth metadata must not be chosen by directory order.
+    """
+    from wildspeech_m84.data import FILES, load_official, digest_bytes
+    from wildspeech_m87.contracts import clip_inventory
+    seen=set();eligible=[];diagnostics=[]
+    for folder in candidates:
+        root=Path(folder).expanduser()
+        if not root.is_dir() or any(not (root/f).is_file() for f in FILES):
+            continue
+        real=root.resolve()
+        if str(real) in seen:continue
+        seen.add(str(real))
+        try:
+            data=load_official(root)
+            inventory=clip_inventory(data)
+            aligned,check=strict_identity_reconciliation(
+                cache,inventory,allow_prefix_alias=allow_verified_alias)
+            hashes=tuple(digest_bytes(root/f) for f in FILES)
+            rank=0 if check["mapping"]=="EXACT" else 1
+            eligible.append((rank,str(real),root,data,inventory,
+                             aligned,check,hashes))
+            diagnostics.append({"folder":str(root),"match":check["mapping"],
+                                "clips":len(inventory),"rekeyed":check["rekeyed"]})
+        except Exception as exc:
+            # Report bounded diagnostics; never ignore an error silently.
+            diagnostics.append({"folder":str(root),"status":"REJECTED",
+                                "reason":str(exc)[:1200]})
+    if not eligible:
+        raise RuntimeError(
+            "No official six-CSV source matches the existing M8.7 extraction "
+            "cache. Do not mix another WildSpeech dataset release or bypass "
+            "the UID check. Available candidates: "
+            + str(diagnostics[:12])
+        )
+    eligible.sort(key=lambda t:(t[0],t[1]))
+    # Two exact datasets sharing the same audio but having differing labels or
+    # subject metadata would be a serious risk to outcome validation.
+    if len(set(x[-1] for x in eligible))>1:
+        raise RuntimeError(
+            "Several CSV bundles match the audio cache but have different "
+            "CSV SHA-256 fingerprints. Choose the exact M8.4/M8.6 frozen "
+            "official source explicitly; do not guess. Candidates: "
+            +str(diagnostics)
+        )
+    best=eligible[0]
+    return best[2],best[3],best[4],best[5],best[6],diagnostics
