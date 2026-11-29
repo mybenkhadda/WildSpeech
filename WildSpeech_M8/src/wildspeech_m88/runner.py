@@ -60,8 +60,24 @@ def preflight(data_root,phase0_root,m86_root,cache_root,official=True):
     return data,folds,inventory,bases,i5,cache,cache_info
 
 
-def prepare(data,inventory,cache,allow_unreviewed_child=False,human_qa_pass=False):
+def prepare(data,inventory,cache,allow_unreviewed_child=False,human_qa_pass=False,
+            offline_rescored=None):
     frame=join_official(inventory,cache,data.train_students,data.test_students)
+    if offline_rescored is not None and Path(offline_rescored).is_file():
+        rescored=pd.read_parquet(offline_rescored)
+        if rescored.uid.isna().any() or rescored.uid.duplicated().any() or \
+                set(rescored.uid)-set(frame.uid):
+            raise RuntimeError("Offline target repair contains bad clip IDs")
+        cols=[c for c in rescored if c.startswith('rescored_')]
+        frame=frame.merge(rescored[['uid','target_valid_curated']+cols],
+                          how='left',on='uid',validate='one_to_one')
+        approved=frame.target_valid_curated.eq(True)
+        frame['target_valid']=frame.target_valid.fillna(False).astype(bool)|approved
+        for derived in cols:
+            standard=derived.removeprefix('rescored_')
+            if standard not in frame:frame[standard]=np.nan
+            frame.loc[approved,standard]=frame.loc[approved,derived]
+        frame=frame.drop(columns=cols+['target_valid_curated'])
     frame,views,quality=prepare_evidence(frame,allow_unreviewed_child,human_qa_pass)
     if frame[frame.split.eq("test")].item_score.notna().any():
         raise RuntimeError("Test item labels detected")
@@ -101,8 +117,10 @@ def evaluate(data_root,phase0_root,m86_root,cache_root,output_root,
         data_root,phase0_root,m86_root,cache_root,official)
     from .qa import human_qa_status
     review=human_qa_status(out.parent/'qa'/'M88_MANUAL_LOCALIZATION_QA_PRIVATE.csv')
+    offline_path=out.parent/'p01'/'rescored_mapped_phone_PRIVATE.parquet'
     frame,views,quality=prepare(data,inventory,cache,
-                       config.allow_unreviewed_child,review.get('status')=='PASS')
+                       config.allow_unreviewed_child,review.get('status')=='PASS',
+                       offline_rescored=offline_path)
     quality['human_review']=review
     if config.mode=="SCREEN":
         folds=folds[folds.repeat.eq(0)].reset_index(drop=True)
@@ -119,6 +137,12 @@ def evaluate(data_root,phase0_root,m86_root,cache_root,output_root,
         "i5_sha256":bases["I5_oof_sha256"],
         "cache_fingerprint":cache_info["fingerprint"],
         "inventory_sha256":bases["inventory_sha256"],
+        "offline_target_sha256":(sha256_file(offline_path) if offline_path.is_file() else None),
+        "human_qa_sha256":(sha256_file(out.parent/'qa'/'M88_MANUAL_LOCALIZATION_QA_PRIVATE.csv')
+                           if (out.parent/'qa'/'M88_MANUAL_LOCALIZATION_QA_PRIVATE.csv').is_file() else None),
+        "phonetic_feature_sha256":sha256_file(Path(cache_root)/'features'/'phonetic_clip_features_PRIVATE.parquet'),
+        "word_asr_sha256":(sha256_file(Path(cache_root)/'features'/'word_asr_PRIVATE.parquet')
+                           if (Path(cache_root)/'features'/'word_asr_PRIVATE.parquet').is_file() else None),
     }
     signature=config.signature()
     manifest={"contract":"wildspeech-m88-v1", "mode":config.mode,
@@ -202,8 +226,17 @@ def evaluate(data_root,phase0_root,m86_root,cache_root,output_root,
                 verdict,reason="CONTROL","Negative control cannot be promoted"
             if config.allow_unreviewed_child:
                 verdict,reason="EXPLORATORY","Unreviewed localization enabled"
+            # A speech model must outperform the quality/duration-only
+            # negative control, not merely the original screening baseline.
+            extra=None
+            if arm not in CONTROLS and "C0" in all_oof:
+                extra=compare_runs(all_oof["C0"],oof,folds,ids,y,data.instruments,
+                      bases["fold_hash"],bases["fold_hash"],"M88_C0","M88_"+arm)
+                if extra["mean_fold_delta_r2"]<=0 or extra["school_pooled_delta_r2"] is None or extra["school_pooled_delta_r2"]<-.005:
+                    verdict,reason="HOLD","Failed incremental evidence versus nuisance-only C0"
             comparisons.append({"arm":arm,"verdict":verdict,
-                                "reason":reason,"comparison":cmp})
+                                "reason":reason,"comparison":cmp,
+                                "incremental_vs_C0":extra})
     _atomic_json(out/"results.json",{
         "mode":config.mode,"anchors":source_anchors,"config":dataclasses.asdict(config),
         "model_metrics":results,"comparisons":comparisons,
@@ -237,7 +270,21 @@ def make_submission(data_root,phase0_root,m86_root,cache_root,output_root,
         data_root,phase0_root,m86_root,cache_root,official=True)
     if result["anchors"]["i5_sha256"]!=bases["I5_oof_sha256"]:
         raise RuntimeError("Frozen I5 anchor drift since FULL comparison")
-    frame,views,quality=prepare(data,inventory,cache,False)
+    from .qa import human_qa_status
+    qa_path=Path(output_root).parent/'qa'/'M88_MANUAL_LOCALIZATION_QA_PRIVATE.csv'
+    rescore_path=Path(output_root).parent/'p01'/'rescored_mapped_phone_PRIVATE.parquet'
+    current_hashes={
+        'offline_target_sha256':sha256_file(rescore_path) if rescore_path.is_file() else None,
+        'human_qa_sha256':sha256_file(qa_path) if qa_path.is_file() else None,
+        'phonetic_feature_sha256':sha256_file(Path(cache_root)/'features'/'phonetic_clip_features_PRIVATE.parquet'),
+        'word_asr_sha256':sha256_file(Path(cache_root)/'features'/'word_asr_PRIVATE.parquet')
+                         if (Path(cache_root)/'features'/'word_asr_PRIVATE.parquet').is_file() else None}
+    if any(result['anchors'].get(k)!=v for k,v in current_hashes.items()):
+        raise RuntimeError('Qwen/IPA/QA/phonetic source changed since FULL CV')
+    qa=human_qa_status(qa_path)
+    frame,views,quality=prepare(data,inventory,cache,False,
+                         human_qa_pass=qa.get('status')=='PASS',
+                         offline_rescored=rescore_path)
     tr=frame[frame.split.eq("train")].copy()
     te=frame[frame.split.eq("test")].copy()
     te["item_score"]=np.nan
