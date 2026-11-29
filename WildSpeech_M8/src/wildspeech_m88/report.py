@@ -36,7 +36,8 @@ def create_report(root,metrics,comparisons,quality,fold_rows):
                           str(c.get("reason","")),
                           f"- Mean paired student-fold ΔR²: {r.get('mean_fold_delta_r2')}",
                           f"- School pooled ΔR²: {r.get('school_pooled_delta_r2')}",
-                          f"- Paired fold win fraction: {r.get('win_fraction')}",""])
+                          f"- Paired fold win fraction: {r.get('win_fraction')}",
+                          f"- Additional fold ΔR² vs C0 nuisance: {(c.get('incremental_vs_C0') or {}).get('mean_fold_delta_r2')}",""])
     (root/"M88_REPORT.md").write_text("\n".join(parts),encoding="utf-8")
     if fold_rows:
         pd.DataFrame(fold_rows).to_csv(root/"fold_diagnostics_PRIVATE.csv",index=False)
