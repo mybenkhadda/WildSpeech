@@ -65,7 +65,10 @@ def preflight(data_root,phase0_root,m86_root,cache_root,official=True):
     i5,sha=load_anchor(m86_root,data,folds,"I5")
     if sha!=bases["I5_oof_sha256"]:
         raise RuntimeError("M8.6 I5 anchor SHA drift")
-    cache,cache_info=verify_cache(cache_root,inventory,check_pairs=True,
+    # FULL outcome training uses consolidated Parquet features only; saved
+    # CTC posterior NPZ shards are optional for manual target repair, not
+    # a dependency of item teachers or student-level outcome models.
+    cache,cache_info=verify_cache(cache_root,inventory,check_pairs=False,
                                   allow_verified_rekey=True)
     # Original exact input inventory/model fingerprint is validated by M87;
     # do not assume a backup file's name proves provenance.
