@@ -21,6 +21,7 @@ class M88Config:
     correction_strength: float = .25
     phenotype_clusters: int = 3
     min_phenotype_clips: int = 90
+    training_device: str = "cpu"  # explicit 'cuda' enables GPU Ridge; no silent fallback
     allow_unreviewed_child: bool = False
     mode: str = "SCREEN"
     arms: tuple[str, ...] = DEFAULT_SCREEN
@@ -30,6 +31,8 @@ class M88Config:
             raise ValueError("Invalid M8.8 mode")
         if not self.arms or set(self.arms) - set(ARMS) or len(self.arms) != len(set(self.arms)):
             raise ValueError("Invalid/duplicate M8.8 arms")
+        from .gpu_ridge import ensure_device
+        ensure_device(self.training_device)
         if self.mode == "FULL" and set(self.arms) != set(ARMS):
             raise ValueError("FULL must include all preregistered arms and C0 control")
         if not 0 < self.correction_strength <= 1:
