@@ -1,0 +1,144 @@
+"""M8.7 cache vs official-CSV identity audit and guarded path-only UID reconciliation.
+
+Never reconcile on subject/score similarity, positional order, or approximate
+audio duration. The *only* automatically supported divergence is a filename
+directory prefix, with full split/subject/task/basename/prompt/score parity.
+The immutable Parquet/NPZ shards are never rewritten.
+"""
+from __future__ import annotations
+
+from pathlib import Path, PurePosixPath
+import numpy as np
+import pandas as pd
+
+
+def _basename(path):
+    if pd.isna(path):
+        return ""
+    return PurePosixPath(str(path).replace("\\", "/")).name
+
+
+def _identity(frame):
+    needed = {"uid", "split", "filename", "subject_id", "task"}
+    missing = needed - set(frame)
+    if missing:
+        raise RuntimeError("Identity audit missing columns: " + ", ".join(sorted(missing)))
+    if frame.uid.isna().any() or frame.uid.duplicated().any():
+        raise RuntimeError("Identity audit encountered null/duplicated UIDs")
+    d=frame[["uid","split","filename","subject_id","task"]].copy()
+    for col in ("uid","split","filename","subject_id","task"):
+        if d[col].isna().any():
+            raise RuntimeError(f"Null clip identity {col}")
+        d[col]=d[col].astype(str)
+    d["_basename"]=frame.filename.map(_basename).astype(str)
+    if (d._basename=="").any():
+        raise RuntimeError("Empty filename basename in identity metadata")
+    if "expected_text" in frame:
+        d["expected_text"]=frame.expected_text.fillna("").astype(str)
+    if "item_score" in frame:
+        d["item_score"]=pd.to_numeric(frame.item_score,errors="coerce")
+    return d
+
+
+def audit_cache_identity(cache, inventory, preview=4):
+    """Return a small, nonmutating diagnostic, never labels or full data."""
+    c=_identity(cache);v=_identity(inventory)
+    a=set(c.uid);b=set(v.uid);overlap=a&b
+    result={
+        "cache_clips":len(c),"inventory_clips":len(v),
+        "shared_uids":len(overlap),
+        "cache_only_uids":len(a-b),"inventory_only_uids":len(b-a),
+        "cache_splits":c.split.value_counts().to_dict(),
+        "inventory_splits":v.split.value_counts().to_dict(),
+        "cache_only_examples":c.loc[c.uid.isin(a-b),
+                                    ["split","filename","subject_id","task"]]
+                                    .head(preview).to_dict("records"),
+        "inventory_only_examples":v.loc[v.uid.isin(b-a),
+                                        ["split","filename","subject_id","task"]]
+                                        .head(preview).to_dict("records"),
+    }
+    key=["split","subject_id","task","_basename"]
+    result["cache_ambiguous_basename_keys"]=int(c.duplicated(key).sum())
+    result["inventory_ambiguous_basename_keys"]=int(v.duplicated(key).sum())
+    if not c.duplicated(key).any() and not v.duplicated(key).any():
+        j=c.merge(v,on=key,how="outer",suffixes=("_cache","_official"),
+                  indicator=True,validate="one_to_one")
+        result["basename_identity_matches"]=int(j._merge.eq("both").sum())
+        result["basename_identity_only_cache"]=int(j._merge.eq("left_only").sum())
+        result["basename_identity_only_official"]=int(j._merge.eq("right_only").sum())
+        same=j[j._merge.eq("both")]
+        if {"expected_text_cache","expected_text_official"}.issubset(same):
+            result["expected_text_disagreements"]=int(
+                same.expected_text_cache.ne(same.expected_text_official).sum())
+        if {"item_score_cache","item_score_official"}.issubset(same):
+            x=pd.to_numeric(same.item_score_cache,errors="coerce")
+            y=pd.to_numeric(same.item_score_official,errors="coerce")
+            mismatch=~(x.eq(y)|(x.isna()&y.isna()))
+            result["observed_item_score_disagreements"]=int(mismatch.sum())
+        result["uid_disagreements_on_matching_basename"]=int(
+            same.uid_cache.ne(same.uid_official).sum())
+    return result
+
+
+def strict_identity_reconciliation(cache, inventory, allow_prefix_alias=False):
+    """Return (copy, audit), refusing every unverified identity difference.
+
+    If the IDs match, check split, filename, student and task. For filename-only
+    UID differences, allow a FULL one-to-one match of normalized basenames only
+    after every other available invariant agrees. This is only for aliasing
+    leading directory paths, never arbitrary name changes or missing clips.
+    """
+    from wildspeech_m87.contracts import stable_uid
+    c=_identity(cache);v=_identity(inventory)
+    info=audit_cache_identity(cache,inventory)
+    for name,d in (("cache",c),("inventory",v)):
+        if any(stable_uid(s,fn)!=uid
+               for s,fn,uid in zip(d.split,d.filename,d.uid)):
+            raise RuntimeError(f"{name} UIDs differ from the pinned M8.7"
+                               " stable_uid(split,filename) function. "
+                               f"Identity diagnostic: {info}")
+    key=["split","subject_id","task","_basename"]
+    if c.duplicated(key).any() or v.duplicated(key).any():
+        raise RuntimeError(f"Non-unique path-based clip identity. {info}")
+    j=c.merge(v,on=key,how="outer",suffixes=("_cache","_official"),
+              indicator=True,validate="one_to_one")
+    if len(c)!=len(v) or len(j)!=len(c) or not j._merge.eq("both").all():
+        raise RuntimeError("M8.7 audio clips do not match official CSV clips "
+                           f"by split/student/task/filename basename. {info}")
+    if "expected_text_cache" in j and "expected_text_official" in j:
+        if not j.expected_text_cache.eq(j.expected_text_official).all():
+            raise RuntimeError("Cached and official expected_text differ. "
+                               f"Do not repair identities from prompt similarity. {info}")
+    if "item_score_cache" in j and "item_score_official" in j:
+        a=pd.to_numeric(j.item_score_cache,errors="coerce")
+        b=pd.to_numeric(j.item_score_official,errors="coerce")
+        train=j.split.eq("train")
+        same=a.eq(b)|(a.isna()&b.isna())
+        if not same[train].all():
+            raise RuntimeError("Observed training item scores differ between "
+                               f"M8.7 cache and official CSV. {info}")
+    # Exact, literal recording filenames are still required when UIDs match.
+    same_uid=j.uid_cache.eq(j.uid_official)
+    same_path=j.filename_cache.eq(j.filename_official)
+    if same_uid.all() and same_path.all():
+        result=cache.copy()
+        info["mapping"]="EXACT"
+        info["rekeyed"]=0
+        return result,info
+    # Basename equality follows from the joined identity key. Differences are
+    # restricted to directory path only (e.g. wav/clip.wav vs clip.wav).
+    if not allow_prefix_alias:
+        raise RuntimeError("M8.7 UID sets differ because recording filename "
+                           "directory paths differ; explicit verified alias "
+                           f"permission required. Diagnostic: {info}")
+    mapping=dict(zip(j.uid_cache.astype(str),j.uid_official.astype(str)))
+    if len(mapping)!=len(cache) or len(set(mapping.values()))!=len(inventory):
+        raise RuntimeError("Clip UID reconciliation is not a bijection")
+    result=cache.copy()
+    result["cache_original_uid"]=result.uid.astype(str)
+    result["uid"]=result.uid.astype(str).map(mapping)
+    if result.uid.isna().any() or result.uid.duplicated().any():
+        raise RuntimeError("Broken UID map after verified prefix reconciliation")
+    info["mapping"]="VERIFIED_FILENAME_DIRECTORY_ALIAS"
+    info["rekeyed"]=int(sum(k!=v for k,v in mapping.items()))
+    return result,info
