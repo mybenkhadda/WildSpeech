@@ -47,6 +47,19 @@ def preflight(data_root,phase0_root,m86_root,cache_root,official=True):
     from wildspeech_m87.evaluation import load_anchor
     data=load_official(data_root)
     folds,_,inventory,bases=validate_baselines(data,phase0_root,m86_root,official)
+    # A file with identical clip identifiers but altered school metadata is
+    # NOT an acceptable substitute for the original frozen M8.4 dataset.
+    # Recheck the actual school assignments against the frozen school folds.
+    if official:
+        schools=data.train_students.school_id.fillna("UNKNOWN").astype(str).to_numpy()
+        for fold in folds[folds.scheme.eq("school")].itertuples():
+            a=set(schools[np.asarray(fold.train_pos,int)])
+            b=set(schools[np.asarray(fold.valid_pos,int)])
+            if a & b:
+                raise RuntimeError("School identifiers in current CSVs do not match "
+                                   "the original school-disjoint frozen folds. "
+                                   "Restore the original M8.4 dataset; do not "
+                                   "use a superficially compatible audio inventory.")
     if "I5_oof_path" not in bases:
         raise RuntimeError("Missing FULL frozen M8.6 I5 baseline")
     i5,sha=load_anchor(m86_root,data,folds,"I5")
