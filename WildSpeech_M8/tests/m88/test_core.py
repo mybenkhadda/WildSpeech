@@ -144,7 +144,7 @@ class TestM88(unittest.TestCase):
         module._base_design=lambda tm,vm,tc,vc:(
             pd.DataFrame({"s":[float(i%3) for i in range(len(tm))]},index=tm.index),
             pd.DataFrame({"s":[float(i%3) for i in range(len(vm))]},index=vm.index))
-        module._baseline_inner_oof=lambda tm,tc,y,k,seed,alpha:np.repeat(np.mean(y),len(y))
+        module._baseline_inner_oof=lambda tm,tc,y,k,seed,alpha,training_device="cpu":np.repeat(np.mean(y),len(y))
         try:
             d=self.frame
             ids=sorted(d.subject_id.unique())
