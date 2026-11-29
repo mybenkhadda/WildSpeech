@@ -20,7 +20,7 @@ ALLOWED_ROOTS={"WildSpeech_M87","M87_DEEP_EDA","M87_RESEARCH_EXPORT",
 
 
 def processed_cache_status(cache_root, expected_clips=24518,
-                           expected_pairs=512):
+                           expected_pairs=512, require_shards=True):
     """Fast, read-only M8.7 archive completeness test for this pinned backup.
 
     Unlike an extraction manifest alone, checks consolidated feature-row
@@ -41,9 +41,11 @@ def processed_cache_status(cache_root, expected_clips=24518,
         "missing_npz":len(a-b),"missing_parquet":len(b-a),
         "expected_clips":expected_clips,"expected_pairs":expected_pairs,
     }
-    if not manifest.is_file() or not consolidated.is_file() or a!=b:
+    if not manifest.is_file() or not consolidated.is_file():
         return state
-    if expected_pairs is not None and len(a)!=int(expected_pairs):
+    if require_shards and a!=b:
+        return state
+    if require_shards and expected_pairs is not None and len(a)!=int(expected_pairs):
         return state
     try:
         doc=json.loads(manifest.read_text())
@@ -60,10 +62,12 @@ def processed_cache_status(cache_root, expected_clips=24518,
         state["error"]=type(exc).__name__+": "+str(exc)[:300]
         return state
     state["ready"]=True
+    state["profile"]="FULL_CACHE" if require_shards else "MODEL_READY"
     return state
 
 
-def restore_cached_private_backup(cache_dir,restore_root,expected_draft_id=24639750):
+def restore_cached_private_backup(cache_dir,restore_root,expected_draft_id=24639750,
+                                  profile="full"):
     """Recover locally downloaded ZIP plus index; never needs Zenodo token.
 
     Returns None when no COMPLETE local archive is present. All part hashes
@@ -87,7 +91,7 @@ def restore_cached_private_backup(cache_dir,restore_root,expected_draft_id=24639
         return None
     print("[M88 restore] Reusing existing local ZIP archive; no Zenodo download.",
           flush=True)
-    return restore_from_local(parts,restore_root,expected_index=index)
+    return restore_from_local(parts,restore_root,expected_index=index,profile=profile)
 
 
 
@@ -153,12 +157,26 @@ def _download(session, url, dest, checksum):
     return dest
 
 
-def restore_from_local(parts,restore_root,expected_index=None,progress_every=50):
+def _is_model_member(rel):
+    """Only source manifests/features needed by M8.8 FULL tabular models.
+
+    The NPZ posterior tensors remain in the original fully SHA-verified ZIP;
+    targeted offline rescoring requires an explicit later FULL restoration.
+    """
+    if rel.parts[:2] != ("WildSpeech_M87","speech") or len(rel.parts)<4:
+        return False
+    return rel.parts[2] in ("features","manifests")
+
+
+def restore_from_local(parts,restore_root,expected_index=None,progress_every=50,
+                       profile="full"):
     """Verify M87 v1 archive parts and restore idempotently; no overwrite.
 
     Before extraction, audit complete part enumeration and all ZIP member
     manifests. Abort if an existing destination has conflicting content.
     """
+    if profile not in ("full","model"):
+        raise ValueError("Restore profile must be 'full' or 'model'")
     parts=list(map(Path,parts));root=Path(restore_root).resolve()
     if not parts:raise FileNotFoundError("No M8.7 archive ZIP parts supplied")
     if expected_index:
@@ -177,7 +195,7 @@ def restore_from_local(parts,restore_root,expected_index=None,progress_every=50)
         stamps={p.name.split("_PART_")[0] for p in parts}
         if len(stamps)!=1:raise RuntimeError("Mixed M8.7 backups detected")
     root.mkdir(parents=True,exist_ok=True)
-    n_restored=n_same=0
+    n_restored=n_same=n_skipped=0
     started=time.monotonic()
     manifests=[]
     for part in parts:
@@ -198,6 +216,9 @@ def restore_from_local(parts,restore_root,expected_index=None,progress_every=50)
                           f"written={n_restored}, identical={n_same}; "+
                           f"elapsed={time.monotonic()-started:.0f}s",flush=True)
                 rel=Path(entry["path"])
+                if profile=="model" and not _is_model_member(rel):
+                    n_skipped+=1
+                    continue
                 if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] not in ALLOWED_ROOTS:
                     raise RuntimeError(f"Unsafe backup archive path: {rel}")
                 dest=(root/rel).resolve()
@@ -217,16 +238,20 @@ def restore_from_local(parts,restore_root,expected_index=None,progress_every=50)
                     n_restored+=1
                 finally:tmp.unlink(missing_ok=True)
     print(f"[M88 restore] COMPLETE: written={n_restored}, "+
-          f"identical={n_same}, {time.monotonic()-started:.0f}s",flush=True)
-    return {"restored":n_restored,"same":n_same,
+          f"identical={n_same}, intentionally skipped={n_skipped}, "+
+          f"{time.monotonic()-started:.0f}s",flush=True)
+    return {"profile":profile,"restored":n_restored,"same":n_same,
+            "skipped":n_skipped,
             "total_manifest_files":sum(len(x["files"]) for x in manifests),
             "root":str(root)}
 
 
-def restore_from_private_zenodo(draft_id,token,cache_dir,restore_root):
+def restore_from_private_zenodo(draft_id,token,cache_dir,restore_root,
+                                profile="full"):
     """Authenticated Zenodo deposition download; NEVER publish the draft."""
     ident=int(draft_id)
-    local=restore_cached_private_backup(cache_dir,restore_root,expected_draft_id=ident)
+    local=restore_cached_private_backup(cache_dir,restore_root,
+          expected_draft_id=ident,profile=profile)
     if local is not None:return local
     if not token:raise ValueError("Zenodo private draft requires API token")
     with requests.Session() as session:
@@ -256,7 +281,8 @@ def restore_from_private_zenodo(draft_id,token,cache_dir,restore_root):
             if member is None:raise RuntimeError("Zenodo draft missing part "+entry["file"])
             link=_url(member.get("links",{}).get("download",""))
             parts.append(_download(session,link,dest/entry["file"],entry["sha256"]))
-    return restore_from_local(parts,restore_root,expected_index=index)
+    return restore_from_local(parts,restore_root,expected_index=index,
+                              profile=profile)
 
 
 def fetch_official_csvs(record_id=24635291,destination="/content/m88_official_csvs",token=""):
