@@ -1,0 +1,15 @@
+{
+  "contract": "wildspeech-m88-v1",
+  "seed": 42,
+  "folds_inner": 3,
+  "item_teacher_folds": 3,
+  "item_ridge_alpha": 20.0,
+  "outcome_ridge_alpha": 100.0,
+  "correction_alpha": 100.0,
+  "correction_strength": 0.25,
+  "phenotype_clusters": 3,
+  "min_phenotype_clips": 90,
+  "allow_unreviewed_child": false,
+  "mode": "SCREEN",
+  "arms": ["C0", "E1", "E2", "E3", "E4", "E5", "E7"]
+}
