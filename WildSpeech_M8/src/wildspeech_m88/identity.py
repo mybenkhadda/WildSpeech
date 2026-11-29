@@ -184,14 +184,17 @@ def choose_official_csv_source(candidates, cache, allow_verified_alias=True):
             + str(diagnostics[:12])
         )
     eligible.sort(key=lambda t:(t[0],t[1]))
-    # Two exact datasets sharing the same audio but having differing labels or
-    # subject metadata would be a serious risk to outcome validation.
-    if len(set(x[-1] for x in eligible))>1:
+    # An exact M8.7 filename/UID match takes priority over alternate
+    # basename-only directories (which naturally have different CSV bytes).
+    # Ambiguity is fatal ONLY among equally-ranked matching candidates.
+    best_rank=eligible[0][0]
+    top=[candidate for candidate in eligible if candidate[0]==best_rank]
+    if len(set(x[-1] for x in top))>1:
         raise RuntimeError(
-            "Several CSV bundles match the audio cache but have different "
-            "CSV SHA-256 fingerprints. Choose the exact M8.4/M8.6 frozen "
-            "official source explicitly; do not guess. Candidates: "
+            "Several equally verified CSV bundles have different six-CSV "
+            "SHA-256 fingerprints. Choose the exact original M8.4/M8.6 "
+            "source explicitly; do not guess. Candidates: "
             +str(diagnostics)
         )
-    best=eligible[0]
+    best=top[0]
     return best[2],best[3],best[4],best[5],best[6],diagnostics
