@@ -216,11 +216,11 @@ def restore_from_local(parts,restore_root,expected_index=None,progress_every=50,
                           f"written={n_restored}, identical={n_same}; "+
                           f"elapsed={time.monotonic()-started:.0f}s",flush=True)
                 rel=Path(entry["path"])
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] not in ALLOWED_ROOTS:
+                    raise RuntimeError(f"Unsafe backup archive path: {rel}")
                 if profile=="model" and not _is_model_member(rel):
                     n_skipped+=1
                     continue
-                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] not in ALLOWED_ROOTS:
-                    raise RuntimeError(f"Unsafe backup archive path: {rel}")
                 dest=(root/rel).resolve()
                 if not dest.is_relative_to(root):raise RuntimeError("ZIP path traversal")
                 if dest.exists():
