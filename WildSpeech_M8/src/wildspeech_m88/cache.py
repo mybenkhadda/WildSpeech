@@ -14,7 +14,7 @@ def sha256_file(p):
     return h.hexdigest()
 
 
-def verify_cache(root, inventory=None, check_pairs=True):
+def verify_cache(root, inventory=None, check_pairs=True, allow_verified_rekey=False):
     root = Path(root)
     manifest_path = root/"manifests"/"extraction.json"
     if not manifest_path.is_file():
@@ -38,15 +38,6 @@ def verify_cache(root, inventory=None, check_pairs=True):
         raise ValueError("Phonetic cache missing key columns")
     if frame.uid.isna().any() or frame.uid.duplicated().any():
         raise ValueError("Null or duplicate clip IDs in cache")
-    if inventory is not None:
-        if set(frame.uid) != set(inventory.uid):
-            raise RuntimeError("Extracted clips and original inventory differ")
-        matched=inventory.set_index("uid").subject_id.astype(str)
-        observed=frame.set_index("uid").subject_id.astype(str)
-        if not observed.sort_index().equals(matched.sort_index()):
-            raise RuntimeError("Cached clip/student mapping differs from official metadata")
-        if len(frame) != len(inventory):
-            raise RuntimeError("Incomplete cache")
     # Word-ASR is a separate optional file, never a replacement for phonetic.
     word_path=root/"features"/"word_asr_PRIVATE.parquet"
     if word_path.is_file():
@@ -59,10 +50,18 @@ def verify_cache(root, inventory=None, check_pairs=True):
         if shared-{"word_partial_available"}:
             raise RuntimeError(f"Unexpected word-feature column collision: {shared}")
         frame=frame.drop(columns=list(shared)).merge(word,on="uid",how="left",validate="one_to_one")
+    identity_info={"mapping":"UNCHECKED","rekeyed":0}
+    if inventory is not None:
+        # Keep original cache UIDs for NPZ/posterior provenance, but permit a
+        # fully verified one-to-one in-memory directory-prefix alias.
+        from .identity import strict_identity_reconciliation
+        frame,identity_info=strict_identity_reconciliation(
+            frame,inventory,allow_prefix_alias=allow_verified_rekey)
     info = {"n_clips":len(frame),"n_shard_pairs":len(shards),
             "valid":int(frame.status.eq("VALID").sum()),
             "fingerprint":manifest["fingerprint"],
-            "model_revision":manifest["resolved_phonetic_revision"]}
+            "model_revision":manifest["resolved_phonetic_revision"],
+            "identity":identity_info}
     return frame, info
 
 
