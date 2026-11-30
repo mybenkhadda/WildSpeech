@@ -2,6 +2,24 @@
 
 The M8.8 master notebook now runs **FULL by default**: 100 immutable M8.4 outer folds, including 50 student-disjoint and 50 school-disjoint matched comparisons. There is no SCREEN section in this notebook.
 
+## Kaggle: restore original M8.4/M8.6 frozen references
+
+**This is separate from the M8.7 processed-speech Zenodo archive.** Kaggle cannot see `/content/drive/MyDrive/WildSpeech_M84/phase0` or `WildSpeech_M86/m0pp/full` unless those artifacts are explicitly transferred.
+
+The exact 10 original files for M8.8 FULL were recovered from the connected Google Drive. A private 391 KiB archive is named `M88_FROZEN_REFERENCES_KAGGLE_PRIVATE.zip`. Add it as a **PRIVATE Kaggle notebook input** (Add Input → Upload Dataset), or upload that ZIP to `/kaggle/working/`. It contains:
+
+- M8.4 `phase0/manifests/{fold_manifest.json,data_manifest.json}`
+- M8.4 `phase0/folds/folds.parquet` and `phase0/parity/M84_RESULTS.json`
+- M8.4 reference `phase0/runs/ref_ridge14__5e9a4b9127389e/` OOF, metrics and run manifest
+- M8.6 FULL `m0pp/full/reports/M86_RESULTS.json`
+- M8.6 immutable I4 and I5 OOF Parquet outputs with their original `run_id` folders
+
+The newly added notebook **Section 02B** discovers the bundle under `/kaggle/input` or `/kaggle/working`, checks every file SHA-256, verifies the canonical fold hash `6ee0f59c8cf5ea3d8f20f5fd500353419587660e00949ac6f1e6a16e092c9ce1`, and extracts only when missing. It does not regenerate folds or rewrite conflicting files. The original fold/OOF compatibility is then checked in Section 03 and again by the FULL engine.
+
+Keep the archive private: it contains individual/student-level evaluation predictions. Upload as a *private* Kaggle dataset; do not attach to a public Kaggle notebook output or public Zenodo record.
+
+If you no longer have the ZIP, in Colab/Drive a replacement can be created by copying the exact required files from `MyDrive/WildSpeech_M84/phase0` and `MyDrive/WildSpeech_M86/m0pp/full` while preserving relative paths. No retraining is needed.
+
 ## Execute in order
 
 1. Open [WILDSPEECH_M88_PHONOFUSION_MASTER.ipynb](../notebooks/WILDSPEECH_M88_PHONOFUSION_MASTER.ipynb) using Google Colab, connected to your Google Drive and original M8.4/M8.6 frozen references.
