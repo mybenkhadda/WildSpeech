@@ -1,0 +1,723 @@
+
+"""M8.9: score-regime discovery and held-out continuous outcome prediction.
+
+No test labels, no test-derived thresholds, no clip-level item-score predictors.
+Frozen M8.4 outer folds and frozen M8.6 I5 OOF are read-only anchors.
+"""
+from __future__ import annotations
+import dataclasses
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (balanced_accuracy_score, brier_score_loss,
+                             f1_score, mean_absolute_error, mean_squared_error,
+                             r2_score, roc_auc_score)
+from sklearn.mixture import GaussianMixture
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+TASKS = ("blending", "deletion", "sentence_repetition")
+ACOUSTIC = (
+    "whole_blank_share", "whole_posterior_entropy", "whole_posterior_margin",
+    "whole_target_logp_per_phone", "whole_phone_edit_rate",
+    "duration_s", "speech_activity_ratio", "silence_frac", "rms",
+    "layer_08_09", "layer_08_22", "layer_10_20",
+)
+MODELS = ("I5_frozen", "theta_ridge", "screen_ridge", "screen_hgb",
+          "screen_tail_ridge", "screen_gmm2", "screen_tier3",
+          "speech_ridge", "speech_hgb", "speech_gmm2", "speech_tier3")
+SPEECH_MODELS = {"speech_ridge", "speech_hgb", "speech_gmm2", "speech_tier3"}
+QUANTILES = (1 / 3, 2 / 3)
+
+
+def _json(path, doc):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".partial")
+    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _csv(path, df):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".partial")
+    df.to_csv(tmp, index=False, float_format="%.15g")
+    os.replace(tmp, path)
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(2**20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _numeric(frame):
+    return frame.apply(pd.to_numeric, errors="coerce").replace(
+        [np.inf, -np.inf], np.nan)
+
+
+def _ridge(alpha=30.0):
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median", add_indicator=True,
+                                  keep_empty_features=True)),
+        ("scaler", StandardScaler()),
+        ("ridge", Ridge(alpha=float(alpha))),
+    ])
+
+
+def _hgb(seed=42):
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+        ("hgb", HistGradientBoostingRegressor(
+            max_iter=120, max_leaf_nodes=7, learning_rate=0.035,
+            min_samples_leaf=25, l2_regularization=25,
+            early_stopping=False, random_state=seed)),
+    ])
+
+
+def student_views(data, evidence=None, min_audio_students=45):
+    """Predictors available at test time; NEVER aggregate official item_score.
+
+    Screening: theta, administered clip counts/durations, instrument and
+    original sample rate. Speech: student-local whole-clip features only.
+    Missingness preserved for train-fold-only median imputation.
+    """
+    from wildspeech_m84.reference import metadata_features
+    students = data.train_students.copy()
+    students.index = students.index.astype(str)
+    y = pd.to_numeric(data.labels.reindex(students.index), errors="coerce")
+    if not students.index.is_unique or y.isna().any() or not np.isfinite(y).all():
+        raise ValueError("Invalid official student/label alignment")
+    clips = data.train_clips.copy()
+    clips["subject_id"] = clips.subject_id.astype(str)
+    x = _numeric(metadata_features(clips, students))
+    # In the competition, train clip correctness may exist but test item_score
+    # is absent. Never train on aggregate percent-correct predictors.
+    screen = x.loc[:, [c for c in x if not c.endswith("_pct_correct")]].copy()
+    theta = [t + "_theta" for t in TASKS]
+    available = screen[theta].notna().astype(float)
+    screen["m89_theta_mean"] = screen[theta].mean(axis=1)
+    screen["m89_theta_std"] = screen[theta].std(axis=1)
+    screen["m89_theta_available"] = available.sum(axis=1)
+    for i, task in enumerate(TASKS):
+        screen[f"m89_{task}_theta_available"] = available[theta[i]]
+        for other in TASKS[i+1:]:
+            screen[f"m89_diff_{task}_{other}"] = (screen[f"{task}_theta"]
+                                                   - screen[f"{other}_theta"])
+    screen = _numeric(screen)
+    if any(("pct_correct" in c or "item_score" in c or "outcome" in c)
+           for c in screen.columns):
+        raise RuntimeError("Undeployable screening predictor leaked")
+
+    speech = pd.DataFrame(index=screen.index)
+    if evidence is not None:
+        ev = evidence.copy()
+        if "split" in ev:
+            ev = ev.loc[ev.split.eq("train")].copy()
+        if "uid" in ev and ev.uid.duplicated().any():
+            raise ValueError("Duplicated M8.7 evidence UID")
+        ev["subject_id"] = ev.subject_id.astype(str)
+        ev = ev.loc[ev.subject_id.isin(students.index)].copy()
+        permitted = [c for c in ACOUSTIC if c in ev]
+        for col in permitted:
+            ev[col] = pd.to_numeric(ev[col], errors="coerce").replace(
+                [np.inf, -np.inf], np.nan)
+        for task in TASKS:
+            z = ev[ev.task.eq(task)]
+            if z.empty:
+                continue
+            for col in permitted:
+                grouped = z.groupby("subject_id")[col]
+                name = f"speech__{task}__{col}"
+                speech[name+"__median"] = grouped.median().reindex(speech.index)
+                if col in ("whole_blank_share", "duration_s", "whole_target_logp_per_phone",
+                           "speech_activity_ratio"):
+                    q = grouped.quantile([.25,.75]).unstack(level=-1)
+                    if .25 in q and .75 in q:
+                        speech[name+"__iqr"] = (q[.75]-q[.25]).reindex(speech.index)
+        speech = _numeric(speech)
+        cols = [c for c in speech if (speech[c].notna().sum() >= min_audio_students
+                                        and speech[c].nunique(dropna=True) >= 5)]
+        speech = speech.loc[:, cols].copy()
+    # Unsupervised student-local pooling is safe, but never create features
+    # by selecting on full-data feature-to-outcome associations.
+    assert screen.index.equals(speech.index)
+    if not speech.empty and screen.columns.intersection(speech.columns).size:
+        raise RuntimeError("Duplicate predictor columns")
+    return screen, speech, y.rename("outcome_score")
+
+
+def fold_i5_anchor(i5, row, ids, y):
+    """Align the immutable M8.6 I5 OOF, never substitute fitted predictions."""
+    sub = i5[(i5.scheme == row.scheme) &
+             (i5.repeat == row.repeat) &
+             (i5.fold == row.fold)].copy()
+    va = np.asarray(row.valid_pos, dtype=int)
+    if sub.pos.duplicated().any() or len(sub) != len(va):
+        raise RuntimeError("I5 anchor has duplicate/missing validation positions")
+    by = sub.set_index("pos").reindex(va)
+    if by.y_pred.isna().any() or by.subject_id.astype(str).tolist() != [ids[j] for j in va]:
+        raise RuntimeError("I5 frozen prediction/subject misalignment")
+    if not np.array_equal(by.y_true.to_numpy(float), np.asarray(y)[va]):
+        raise RuntimeError("I5 frozen label misalignment")
+    return by.y_pred.to_numpy(float)
+
+
+def _gmm(y, k, seed):
+    model = GaussianMixture(n_components=k, covariance_type="full",
+                            reg_covar=.35, n_init=3, random_state=seed)
+    model.fit(np.asarray(y).reshape(-1, 1))
+    order = np.argsort(model.means_.ravel())
+    resp = model.predict_proba(np.asarray(y).reshape(-1,1))[:,order]
+    return model, resp, model.means_.ravel()[order]
+
+
+def _mixture(x_train, x_val, y_train, k=2, kind="gmm", seed=42):
+    """Soft-gated, heavily shrunken experts, trained on OUTER train only."""
+    yy = np.asarray(y_train, float)
+    if kind == "gmm":
+        _, resp, centers = _gmm(yy, k, seed)
+        hard = resp.argmax(axis=1)
+    elif kind == "tier":
+        cuts = np.quantile(yy, QUANTILES)
+        if not cuts[0] < cuts[1]:
+            raise RuntimeError("Non-distinct train-fold tertile boundaries")
+        hard = np.searchsorted(cuts, yy, side="right")
+        resp = np.eye(3)[hard]
+        centers = np.array([np.mean(yy[hard==j]) if (hard==j).any() else yy.mean()
+                            for j in range(3)])
+        k = 3
+    else:
+        raise ValueError(kind)
+    if np.unique(hard).size != k or min(np.bincount(hard, minlength=k)) < 6:
+        # Safe fallback; model remains within training samples, no degenerate classifier.
+        return _ridge(60).fit(x_train, yy).predict(x_val), None
+    gate = Pipeline([
+        ("imputer",SimpleImputer(strategy="median", add_indicator=True,
+                                  keep_empty_features=True)),
+        ("scaler",StandardScaler()),
+        ("classifier",LogisticRegression(C=.15, max_iter=1000,
+                                         random_state=seed)),
+    ])
+    gate.fit(x_train, hard)
+    gp = gate.predict_proba(x_val)
+    probs = np.zeros((len(x_val),k))
+    for j,cl in enumerate(gate.named_steps["classifier"].classes_):
+        probs[:,int(cl)] = gp[:,j]
+    preds = np.zeros((len(x_val), k))
+    for j in range(k):
+        # Soft training responsibility, with floor for stable small-n fitting.
+        weights = np.maximum(resp[:, j], .06)
+        expert = _ridge(70.0)
+        expert.fit(x_train, yy, ridge__sample_weight=weights)
+        preds[:,j] = expert.predict(x_val)
+    pred = (preds*probs).sum(axis=1)
+    if not np.isfinite(pred).all():
+        raise RuntimeError("Nonfinite mixture predictions")
+    return pred, {"kind":kind,"centers":centers.tolist(),
+                  "mean_max_gate_prob":float(probs.max(axis=1).mean()),
+                  "soft_gate_probabilities":probs}
+
+
+def predict_fold(screen_train, screen_val, speech_train, speech_val,
+                 y_train, seed=42):
+    """No held-out outcome argument is accepted by this function."""
+    yy = np.asarray(y_train, float)
+    sc, sv = _numeric(screen_train), _numeric(screen_val)
+    theta_cols = [t+"_theta" for t in TASKS]
+    if sc.columns.tolist() != sv.columns.tolist():
+        raise ValueError("Screening train/validation schema changed")
+    if speech_train.columns.tolist()!=speech_val.columns.tolist():
+        raise ValueError("Speech train/validation schema changed")
+    if len(sc)!=len(yy):
+        raise ValueError("Outcome/training-feature mismatch")
+    both = pd.concat([sc,speech_train],axis=1)
+    bothv = pd.concat([sv,speech_val],axis=1)
+    have_speech = not speech_train.empty
+    preds = {}
+    preds["theta_ridge"] = _ridge(30).fit(sc[theta_cols], yy).predict(sv[theta_cols])
+    preds["screen_ridge"] = _ridge(30).fit(sc, yy).predict(sv)
+    preds["screen_hgb"] = _hgb(seed).fit(sc, yy).predict(sv)
+    tail_weights = 1+1.5/(1+np.exp(-np.clip((yy-110)/3, -30, 30)))
+    preds["screen_tail_ridge"] = (_ridge(30).fit(
+        sc, yy, ridge__sample_weight=tail_weights).predict(sv))
+    preds["screen_gmm2"], _ = _mixture(sc, sv, yy, k=2,kind="gmm",seed=seed)
+    preds["screen_tier3"], _ = _mixture(sc, sv, yy, k=3,kind="tier",seed=seed)
+    if have_speech:
+        preds["speech_ridge"] = _ridge(45).fit(both, yy).predict(bothv)
+        preds["speech_hgb"] = _hgb(seed).fit(both, yy).predict(bothv)
+        preds["speech_gmm2"], _ = _mixture(both, bothv, yy,k=2,kind="gmm",seed=seed)
+        preds["speech_tier3"], _ = _mixture(both, bothv, yy,k=3,kind="tier",seed=seed)
+    return preds
+
+
+
+def tier_fold(screen_train, screen_val, speech_train, speech_val, y_train,
+              y_val_for_evaluation_only, seed=42):
+    """Fold-local 3-class cutoffs, CV predictions and no test-derived cutoffs."""
+    ytr=np.asarray(y_train,float)
+    cuts=np.quantile(ytr,QUANTILES)
+    if cuts[0]>=cuts[1]:
+        raise RuntimeError("Tertile score boundaries collapsed")
+    labels=np.searchsorted(cuts,ytr,side="right")
+    truth=np.searchsorted(cuts,np.asarray(y_val_for_evaluation_only,float),side="right")
+    if len(set(labels))!=3:
+        raise RuntimeError("Train fold lacks 3 populated score tiers")
+    models={"majority":None,"screening":(screen_train,screen_val)}
+    if not speech_train.empty:
+        models["screening_plus_speech"]=(
+            pd.concat([screen_train,speech_train],axis=1),
+            pd.concat([screen_val,speech_val],axis=1))
+    records=[]
+    for name,frames in models.items():
+        if frames is None:
+            pred=np.repeat(int(np.bincount(labels).argmax()),len(truth))
+            probabilities=np.zeros((len(truth),3))
+            probabilities[:,int(np.bincount(labels).argmax())]=1
+        else:
+            a,b=frames
+            model=Pipeline([
+                ("imputer",SimpleImputer(strategy="median",add_indicator=True,
+                                          keep_empty_features=True)),
+                ("scaler",StandardScaler()),
+                ("classifier",LogisticRegression(C=.2,max_iter=1000,random_state=seed)),
+            ])
+            model.fit(a,labels)
+            probs=model.predict_proba(b)
+            probabilities=np.zeros((len(truth),3))
+            probabilities[:,model.named_steps["classifier"].classes_.astype(int)]=probs
+            pred=np.argmax(probabilities,axis=1)
+        for i in range(len(truth)):
+            records.append({"tier_model":name,"true_tier":int(truth[i]),
+                            "pred_tier":int(pred[i]),
+                            "train_cut_low":float(cuts[0]),
+                            "train_cut_high":float(cuts[1]),
+                            **{f"p_tier_{k}":float(probabilities[i,k]) for k in range(3)}})
+    return pd.DataFrame(records)
+
+
+def summarize_tier_predictions(tier_oof):
+    """Confusions / probability error aggregated across original repeats."""
+    parts=[]; conf=[]
+    for (model,scheme,rep),z in tier_oof.groupby(["tier_model","scheme","repeat"]):
+        actual=z.true_tier.to_numpy(int);pred=z.pred_tier.to_numpy(int)
+        probs=z[[f"p_tier_{k}" for k in range(3)]].to_numpy(float)
+        balanced=balanced_accuracy_score(actual,pred)
+        parts.append({"tier_model":model,"scheme":scheme,"repeat":rep,
+                      "balanced_accuracy":float(balanced),
+                      "macro_f1":float(f1_score(actual,pred,labels=[0,1,2],average="macro",zero_division=0)),
+                      "ordinal_mae":float(np.abs(actual-pred).mean()),
+                      "accuracy":float((actual==pred).mean()),
+                      "mean_multiclass_brier":float(np.square(probs-np.eye(3)[actual]).sum(axis=1).mean())})
+        for level in range(3):
+            sel=actual==level
+            conf.append({"tier_model":model,"scheme":scheme,"repeat":rep,
+                         "true_tier":level,"n":int(sel.sum()),
+                         "recall":float((pred[sel]==level).mean()) if sel.any() else np.nan})
+    rep=pd.DataFrame(parts)
+    summary=rep.groupby(["tier_model","scheme"],as_index=False).agg(
+        balanced_accuracy=("balanced_accuracy","mean"),
+        macro_f1=("macro_f1","mean"),
+        ordinal_mae=("ordinal_mae","mean"),
+        multiclass_brier=("mean_multiclass_brier","mean"),
+        n_repeats=("repeat","nunique"))
+    return rep,summary,pd.DataFrame(conf)
+
+
+def _score(y, p):
+    y, p = np.asarray(y, float), np.asarray(p, float)
+    return {"r2": float(r2_score(y,p)),
+            "rmse": float(np.sqrt(mean_squared_error(y,p))),
+            "mae": float(mean_absolute_error(y,p))}
+
+
+def _rows_to_result(oof):
+    """One row per model/scheme/repeat; repeat metrics are *pooled* over folds."""
+    rep = []
+    for (model, scheme, repeat), part in oof.groupby(["model","scheme","repeat"]):
+        if part.pos.duplicated().any():
+            raise RuntimeError("Multiple OOF predictions per student/repeat")
+        rep.append({"model":model,"scheme":scheme,"repeat":int(repeat),
+                    "n":len(part),**_score(part.y_true,part.y_pred)})
+    rep = pd.DataFrame(rep)
+    summary = rep.groupby(["model","scheme"],as_index=False).agg(
+        r2=("r2","mean"), rmse=("rmse","mean"),
+        mae=("mae","mean"), sd_r2=("r2","std"),
+        n_repeats=("repeat","nunique"))
+    base = rep[rep.model.eq("I5_frozen")][["scheme","repeat","r2","rmse","mae"]].rename(
+        columns={"r2":"i5_r2","rmse":"i5_rmse","mae":"i5_mae"})
+    paired = rep.merge(base,on=["scheme","repeat"],validate="many_to_one")
+    paired["delta_r2"] = paired.r2-paired.i5_r2
+    paired["delta_rmse"] = paired.i5_rmse-paired.rmse
+    paired["delta_mae"] = paired.i5_mae-paired.mae
+    paired_summary = paired.groupby(["model","scheme"],as_index=False).agg(
+        mean_delta_r2=("delta_r2","mean"),
+        min_delta_r2=("delta_r2","min"),
+        max_delta_r2=("delta_r2","max"),
+        repeat_win_frac=("delta_r2",lambda z:float((z>0).mean())),
+        mean_delta_mae=("delta_mae","mean"))
+    return rep,summary,paired,paired_summary
+
+
+def outcome_regimes(y, meta):
+    """Entire training-label EDA only; these fits are NEVER used in held-out prediction."""
+    yy = np.asarray(y, float)
+    fits=[]; models={}
+    for k in range(1,5):
+        model=GaussianMixture(k, reg_covar=.35, n_init=5, random_state=42).fit(yy.reshape(-1,1))
+        fits.append({"components":k,"bic":float(model.bic(yy.reshape(-1,1))),
+                     "aic":float(model.aic(yy.reshape(-1,1)))})
+        models[k] = model
+    groups=meta.school_id.fillna("UNKNOWN").astype(str)
+    centered = pd.Series(yy,index=meta.index)-pd.Series(yy,index=meta.index).groupby(groups).transform("mean")
+    centered_bic=[]
+    for k in range(1,5):
+        m=GaussianMixture(k,reg_covar=.35,n_init=4,random_state=42).fit(centered.to_numpy().reshape(-1,1))
+        centered_bic.append({"components":k,"bic":float(m.bic(centered.to_numpy().reshape(-1,1)))})
+    cutoff=np.quantile(yy,QUANTILES)
+    return pd.DataFrame(fits), pd.DataFrame(centered_bic), cutoff, models[2]
+
+
+def descriptive_partial_associations(screen, speech, y, meta):
+    """Descriptive partial Spearman correlations, NOT CV incremental value."""
+    if speech.empty:
+        return pd.DataFrame()
+    covars = screen[[f"{t}_theta" for t in TASKS]].copy()
+    categorical = pd.get_dummies(meta[["instrument","school_id"]].fillna("UNKNOWN").astype(str),
+                                  dtype=float, dummy_na=False)
+    covars = pd.concat([covars,categorical],axis=1)
+    ans=[]
+    yy=np.asarray(y,float)
+    for col in speech:
+        v=pd.to_numeric(speech[col],errors="coerce").to_numpy(float)
+        mask=np.isfinite(v)
+        if mask.sum()<50 or np.unique(v[mask]).size<8:
+            continue
+        base=covars.iloc[np.flatnonzero(mask)].copy()
+        target=yy[mask]; observed=v[mask]
+        # Refit nuisance regressions separately on each observed subset.
+        predictor=_ridge(70)
+        resid_y=target-predictor.fit(base,target).predict(base)
+        resid_v=observed-clone(predictor).fit(base,observed).predict(base)
+        if np.std(resid_y)<1e-9 or np.std(resid_v)<1e-9:
+            continue
+        coef,p=stats.spearmanr(resid_y,resid_v)
+        if np.isfinite(coef):
+            ans.append({"feature":col,"n":int(mask.sum()),
+                        "partial_spearman_rho":float(coef),"p_nominal":float(p)})
+    out=pd.DataFrame(ans)
+    if not out.empty:
+        order=np.argsort(out.p_nominal.to_numpy())
+        q=out.p_nominal.to_numpy()[order]*len(out)/np.arange(1,len(out)+1)
+        q=np.minimum.accumulate(q[::-1])[::-1]
+        clean=np.empty(len(q));clean[order]=np.clip(q,0,1)
+        out["bh_q_descriptive"]=clean
+        out=out.sort_values("partial_spearman_rho",key=lambda z:z.abs(),ascending=False)
+    return out
+
+
+def diagnostic_by_tier(oof, score_cut=(93,100), tail_cut=110):
+    """Score-defined groups used ONLY after obtaining held-out predictions."""
+    levels=np.asarray(score_cut,float)
+    d=oof.copy()
+    d["true_tier"]=np.searchsorted(levels,d.y_true.to_numpy(float),side="right")
+    d["error"]=d.y_pred-d.y_true
+    d["squared_error"]=d.error**2
+    d["absolute_error"]=d.error.abs()
+    d["high_tail"] = d.y_true>=tail_cut
+    group=d.groupby(["model","scheme","true_tier"],as_index=False).agg(
+        n=("pos","size"),mean_true=("y_true","mean"),
+        mean_pred=("y_pred","mean"),bias=("error","mean"),
+        rmse=("squared_error",lambda z:float(np.sqrt(z.mean()))),
+        mae=("absolute_error","mean"),sse=("squared_error","sum"))
+    total=d.groupby(["model","scheme"])["squared_error"].sum().rename("total_sse")
+    group=group.join(total,on=["model","scheme"])
+    group["sse_fraction"]=group.sse/group.total_sse
+    tail=d.groupby(["model","scheme","high_tail"],as_index=False).agg(
+        n=("pos","size"),bias=("error","mean"),
+        mae=("absolute_error","mean"),
+        sse=("squared_error","sum"))
+    tail=tail.join(total,on=["model","scheme"])
+    tail["sse_fraction"]=tail.sse/tail.total_sse
+    return group,tail
+
+
+def run_frozen_cv(data, folds, i5, screen, speech, y, out,
+                  mode="FULL", seed=42, code_fingerprint="", fold_hash=""):
+    """Restartable original-fold CV; baseline I5 used for evaluation ONLY.
+
+    Per-fold checkpoint includes all models. Existing complete checkpoints are
+    SHA-checked and use immutable manifest/source identity; never refit part of
+    a checkpoint silently or tune on validation outcomes.
+    """
+    out=Path(out);out.mkdir(parents=True,exist_ok=True)
+    if mode not in ("SCREEN","FULL"):
+        raise ValueError("mode must be SCREEN or FULL")
+    n=len(y); ids=data.train_students.index.astype(str).tolist()
+    if screen.index.astype(str).tolist()!=ids or speech.index.astype(str).tolist()!=ids:
+        raise RuntimeError("Student predictor row/identity order changed")
+    if len(i5)==0 or set(i5.scheme.unique())!={"student","school"}:
+        raise RuntimeError("Missing immutable I5 student/school OOF")
+    if mode=="FULL":
+        if len(folds)!=100 or folds.scheme.value_counts().to_dict()!={"student":50,"school":50}:
+            raise RuntimeError("FULL requires all 100 original frozen folds")
+        work=folds
+    else:
+        work=folds[folds.repeat.eq(0)].copy()
+    x_hash=hashlib.sha256(pd.util.hash_pandas_object(
+        pd.concat([screen,speech],axis=1),index=True).values.tobytes()).hexdigest()
+    y_hash=hashlib.sha256(np.asarray(y,float).tobytes()).hexdigest()
+    manifest={"mode":mode,"seed":seed,"fold_hash":fold_hash,
+              "code_fingerprint":code_fingerprint,
+              "feature_sha256":x_hash,"training_targets_sha256":y_hash,
+              "models":list(MODELS if not speech.empty else
+                            [m for m in MODELS if m not in SPEECH_MODELS]),
+              "n_students":n,"n_folds":len(work),
+              "scientific_note":"Frozen I5 is read-only; per-fold M89 models trained only on outer TRAIN."}
+    manifest_path=out/"manifest.json"
+    if manifest_path.exists():
+        old=json.loads(manifest_path.read_text())
+        if old!=manifest:
+            raise RuntimeError("M89 output folder contains a different CV/data/source fingerprint; choose new directory")
+    else:
+        _json(manifest_path,manifest)
+    records=[]
+    tier_records=[]
+    for fi,row in enumerate(work.itertuples(),1):
+        tr=np.asarray(row.train_pos,int);va=np.asarray(row.valid_pos,int)
+        if len(tr)==0 or len(va)==0 or np.intersect1d(tr,va).size:
+            raise ValueError("Invalid original fold positions")
+        if (max(tr.max(),va.max())>=n or
+            len(tr)+len(va)!=n or
+            set(np.concatenate([tr,va]))!=set(range(n))):
+            raise ValueError("Frozen fold positions do not partition all training students")
+        if row.scheme=="school":
+            group=data.train_students.school_id.fillna("UNKNOWN").astype(str).to_numpy()
+            if set(group[tr]) & set(group[va]):
+                raise RuntimeError("School-held-out frozen fold has school overlap")
+        anchor=fold_i5_anchor(i5,row,ids,y)
+        path=out/"checkpoints"/(f"{row.scheme}_r{int(row.repeat):02d}_f{int(row.fold):02d}.csv")
+        meta=path.with_suffix(".json")
+        if path.is_file() and meta.is_file():
+            saved=json.loads(meta.read_text())
+            if saved.get("manifest") != manifest or saved.get("sha256")!=_sha(path):
+                raise RuntimeError("M89 checkpoint source/hash mismatch: "+str(path))
+            fold_frame=pd.read_csv(path,dtype={"subject_id":str})
+            expected_names=set(manifest["models"])
+            if (set(fold_frame.model)!=expected_names or
+                len(fold_frame)!=len(va)*len(expected_names)):
+                raise RuntimeError("Incomplete M89 fold checkpoint: "+str(path))
+            for model,z in fold_frame.groupby("model"):
+                z=z.sort_values("pos")
+                if z.pos.to_numpy(int).tolist()!=sorted(va.tolist()):
+                    raise RuntimeError("Checkpoint fold positions changed")
+                if z.subject_id.tolist()!=[ids[k] for k in sorted(va.tolist())]:
+                    raise RuntimeError("Checkpoint student identities changed")
+                if not np.allclose(z.y_true.to_numpy(float), np.asarray(y)[z.pos.to_numpy(int)],rtol=0,atol=1e-11):
+                    raise RuntimeError("Checkpoint targets changed")
+            print(f"[M89] {fi:03d}/{len(work)} {row.scheme} r{row.repeat} f{row.fold}: REUSED",flush=True)
+        else:
+            predictions = predict_fold(screen.iloc[tr],screen.iloc[va],
+                                       speech.iloc[tr],speech.iloc[va],
+                                       np.asarray(y)[tr],seed=seed+int(row.repeat)*19+int(row.fold))
+            predictions={"I5_frozen":anchor,**predictions}
+            rows=[]
+            for m,p in predictions.items():
+                p=np.asarray(p,float)
+                if len(p)!=len(va) or not np.isfinite(p).all():
+                    raise RuntimeError(f"Nonfinite M89 predictions: {m}")
+                rows.extend(dict(scheme=row.scheme,repeat=int(row.repeat),
+                                 fold=int(row.fold),pos=int(k),subject_id=ids[k],
+                                 y_true=float(np.asarray(y)[k]),y_pred=float(v),model=m)
+                            for k,v in zip(va,p))
+            fold_frame=pd.DataFrame(rows)
+            _csv(path,fold_frame)
+            _json(meta,{"sha256":_sha(path),"manifest":manifest})
+            print(f"[M89] {fi:03d}/{len(work)} {row.scheme} r{row.repeat} f{row.fold}: TRAINED",flush=True)
+        # Tier classification is descriptive and separately checkpointed.
+        # Its cutoffs use train-fold outcomes ONLY. Validation outcomes are
+        # provided only after classifier fitting to form reference labels.
+        tier_path=out/"tier_checkpoints"/(f"{row.scheme}_r{int(row.repeat):02d}_f{int(row.fold):02d}.csv")
+        tier_meta=tier_path.with_suffix(".json")
+        if tier_path.is_file() and tier_meta.is_file():
+            prev=json.loads(tier_meta.read_text())
+            if prev.get("manifest")!=manifest or prev.get("sha256")!=_sha(tier_path):
+                raise RuntimeError("M89 tier checkpoint version mismatch")
+            tier_frame=pd.read_csv(tier_path,dtype={"subject_id":str})
+        else:
+            tier_frame=tier_fold(screen.iloc[tr],screen.iloc[va],
+                                 speech.iloc[tr],speech.iloc[va],
+                                 np.asarray(y)[tr],np.asarray(y)[va],
+                                 seed=seed+int(row.repeat)*19+int(row.fold))
+            three=["majority","screening"]+(["screening_plus_speech"] if not speech.empty else [])
+            if len(tier_frame)!=len(va)*len(three):
+                raise RuntimeError("Incomplete M89 tier classifier")
+            tier_frame["scheme"]=row.scheme
+            tier_frame["repeat"]=int(row.repeat)
+            tier_frame["fold"]=int(row.fold)
+            tier_frame["pos"]=np.tile(va,len(three))
+            tier_frame["subject_id"]=[ids[j] for j in tier_frame.pos]
+            _csv(tier_path,tier_frame)
+            _json(tier_meta,{"sha256":_sha(tier_path),"manifest":manifest})
+        tier_records.append(tier_frame)
+        records.append(fold_frame)
+    oof=pd.concat(records,ignore_index=True)
+    tier_oof=pd.concat(tier_records,ignore_index=True)
+    tier_rep,tier_summary,tier_confusion=summarize_tier_predictions(tier_oof)
+    for (model,scheme,repeat),z in oof.groupby(["model","scheme","repeat"]):
+        if len(z)!=n or set(z.pos)!=set(range(n)):
+            raise RuntimeError(f"Incomplete frozen repeat: {model}/{scheme}/{repeat}")
+    rep,summary,paired,paired_summary=_rows_to_result(oof)
+    tiers,tails=diagnostic_by_tier(oof)
+    _csv(out/"oof_predictions_PRIVATE.csv",oof)
+    _csv(out/"repeat_metrics_PRIVATE.csv",rep)
+    _csv(out/"summary_metrics_PRIVATE.csv",summary)
+    _csv(out/"paired_repeat_delta_PRIVATE.csv",paired)
+    _csv(out/"paired_summary_PRIVATE.csv",paired_summary)
+    _csv(out/"tier_error_diagnostics_PRIVATE.csv",tiers)
+    _csv(out/"tail_error_diagnostics_PRIVATE.csv",tails)
+    _csv(out/"tier_classifier_oof_PRIVATE.csv",tier_oof)
+    _csv(out/"tier_classifier_repeat_metrics_PRIVATE.csv",tier_rep)
+    _csv(out/"tier_classifier_summary_PRIVATE.csv",tier_summary)
+    _csv(out/"tier_classifier_per_tier_recall_PRIVATE.csv",tier_confusion)
+    return {"oof":oof,"repeat_metrics":rep,"summary":summary,
+            "paired":paired,"paired_summary":paired_summary,
+            "tier_errors":tiers,"tail_errors":tails,"manifest":manifest,
+            "tier_oof":tier_oof,"tier_repeat":tier_rep,
+            "tier_summary":tier_summary,"tier_recall":tier_confusion}
+
+
+def write_research_figures(out, y, screen, meta, summary,
+                           paired_summary, tier_error, tail_error,
+                           gmm_table, centered_gmm, partial, tier_oof=None):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    out=Path(out); out.mkdir(parents=True,exist_ok=True)
+    colors=plt.rcParams['axes.prop_cycle'].by_key()['color']
+    score=np.asarray(y,float)
+    fig, ax=plt.subplots(2,3,figsize=(18,10))
+    ax[0,0].hist(score,bins=28,density=True,alpha=.7)
+    for c in (93,100,110):ax[0,0].axvline(c,ls="--",lw=1,label=f"score={c}")
+    ax[0,0].set(xlabel="Outcome score",ylabel="Density",title="Score distribution / candidate tiers")
+    ax[0,0].legend(fontsize=8)
+    ax[0,1].plot(gmm_table.components,gmm_table.bic,"o-",label="raw score")
+    ax[0,1].plot(centered_gmm.components,centered_gmm.bic,"s--",label="school-demeaned (exploratory)")
+    ax[0,1].set(xlabel="Gaussian components",ylabel="BIC (lower better)",title="Are there multiple regimes?")
+    ax[0,1].legend()
+    for j, task in enumerate(TASKS):
+        key=task+"_theta"
+        v=pd.to_numeric(screen[key],errors="coerce")
+        mask=v.notna()
+        ax[0,2].scatter(v[mask],score[mask],alpha=.23,s=9,label=task)
+    ax[0,2].set(xlabel="Task theta",ylabel="Outcome",title="Score vs task abilities")
+    ax[0,2].legend(fontsize=8)
+    for j,task in enumerate(TASKS):
+        key=task+"_theta";v=pd.to_numeric(screen[key],errors="coerce")
+        valid=v.notna();raw=pd.DataFrame({"x":v[valid],"y":score[valid]})
+        if len(raw)>30:
+            raw["bin"]=pd.qcut(raw.x.rank(method="first"),8,labels=False)
+            group=raw.groupby("bin").agg(x=("x","median"),y=("y","mean"),se=("y",lambda z:z.std()/np.sqrt(len(z))))
+            ax[1,0].errorbar(group.x,group.y,yerr=group.se,marker="o",capsize=2,label=task)
+    ax[1,0].set(xlabel="Median theta in octile",ylabel="Mean outcome +/- SE",title="Nonlinear ability/outcome relationships")
+    ax[1,0].legend(fontsize=8)
+    z=summary.pivot(index="model",columns="scheme",values="r2")
+    z=z.sort_values("student",ascending=False)
+    x=np.arange(len(z));ax[1,1].bar(x-.2,z.student,.4,label="student")
+    ax[1,1].bar(x+.2,z.school,.4,label="school")
+    ax[1,1].axhline(0,color="black",lw=.7)
+    ax[1,1].set_xticks(x,z.index,rotation=55,ha="right",fontsize=7)
+    ax[1,1].set(ylabel="Repeated pooled OOF R²",title="Continuous prediction: frozen vs new")
+    ax[1,1].legend()
+    z=paired_summary.pivot(index="model",columns="scheme",values="mean_delta_r2")
+    x=np.arange(len(z));ax[1,2].bar(x-.2,z.student,.4,label="student")
+    ax[1,2].bar(x+.2,z.school,.4,label="school")
+    ax[1,2].axhline(0,color="black",lw=.7)
+    ax[1,2].set_xticks(x,z.index,rotation=55,ha="right",fontsize=7)
+    ax[1,2].set(ylabel="Mean repeat Delta R² versus I5",title="Incremental value vs frozen I5")
+    ax[1,2].legend()
+    fig.tight_layout();fig.savefig(out/"01_score_regimes_and_heldout_models.png",dpi=150);plt.close(fig)
+
+    fig,ax=plt.subplots(1,3,figsize=(18,5.7))
+    pick=[x for x in ("I5_frozen","screen_ridge","speech_ridge","screen_gmm2","speech_gmm2") if x in tier_error.model.unique()]
+    z=tier_error[(tier_error.scheme=="student")&(tier_error.model.isin(pick))]
+    for name,g in z.groupby("model"):
+        g=g.sort_values("true_tier")
+        ax[0].plot(g.true_tier,g.bias,marker="o",label=name)
+    ax[0].axhline(0,lw=.7,color="black");ax[0].set_xticks([0,1,2],["Lower","Middle","Upper"])
+    ax[0].set(title="OOF prediction bias by true score tier",ylabel="Predicted minus observed")
+    ax[0].legend(fontsize=8)
+    z=tail_error[(tail_error.scheme=="student")&(tail_error.high_tail)]
+    z=z[z.model.isin(pick)].sort_values("sse_fraction",ascending=False)
+    ax[1].bar(z.model,z.sse_fraction)
+    ax[1].set(title="Share of squared error from scores >=110",ylabel="Fraction of total SSE")
+    ax[1].tick_params(axis="x",rotation=60)
+    if not partial.empty:
+        zz=partial.sort_values("partial_spearman_rho",key=lambda r:r.abs()).tail(14)
+        ax[2].barh(zz.feature,zz.partial_spearman_rho)
+    ax[2].axvline(0,color="black",lw=.7)
+    ax[2].set(title="Speech conditional association\n(descriptive, not CV)",xlabel="Partial Spearman rho")
+    ax[2].tick_params(axis="y",labelsize=7)
+    fig.tight_layout();fig.savefig(out/"02_tail_bias_conditional_speech.png",dpi=150);plt.close(fig)
+
+    if tier_oof is not None and len(tier_oof):
+        # Descriptive 3-class confusion after strictly train-fold-fitted cuts.
+        # Each repeat contains one held-out score tier for every student.
+        schemes=("student","school")
+        model_names=[m for m in ("screening","screening_plus_speech")
+                     if m in tier_oof.tier_model.unique()]
+        fig,axes=plt.subplots(len(model_names),2,figsize=(11,4.5*len(model_names)),squeeze=False)
+        for i,model in enumerate(model_names):
+            for j,scheme in enumerate(schemes):
+                z=tier_oof[(tier_oof.tier_model==model)&(tier_oof.scheme==scheme)]
+                actual=z.true_tier.to_numpy(int); pred=z.pred_tier.to_numpy(int)
+                mat=np.zeros((3,3),dtype=float)
+                for a,b in zip(actual,pred):mat[a,b]+=1
+                mat/=np.maximum(mat.sum(axis=1,keepdims=True),1)
+                ax=axes[i,j]
+                im=ax.imshow(mat,vmin=0,vmax=1,cmap="Blues",aspect="equal")
+                ax.set_xticks(range(3),["Lower","Middle","Upper"])
+                ax.set_yticks(range(3),["Lower","Middle","Upper"])
+                ax.set(xlabel="Predicted (training-cut tiers)",ylabel="Observed (training-cut tiers)",
+                       title=model+" / "+scheme)
+                for a in range(3):
+                    for b in range(3):
+                        ax.text(b,a,f"{mat[a,b]:.2f}",ha="center",va="center",
+                                fontsize=10,color="white" if mat[a,b]>.5 else "black")
+        fig.colorbar(im,ax=axes.ravel().tolist(),label="Row-normalized fraction",fraction=.02,pad=.03)
+        fig.subplots_adjust(right=.87,hspace=.45,wspace=.25)
+        fig.savefig(out/"03_score_tier_confusions.png",dpi=150,bbox_inches="tight")
+        plt.close(fig)
+
+        fig,axes=plt.subplots(1,2,figsize=(11,4.7))
+        for ax,scheme in zip(axes,schemes):
+            for model in model_names:
+                z=tier_oof[(tier_oof.scheme==scheme)&(tier_oof.tier_model==model)]
+                if z.empty:continue
+                prob=z.p_tier_2.to_numpy(float)
+                actual=(z.true_tier.to_numpy(int)==2).astype(float)
+                bins=pd.qcut(pd.Series(prob).rank(method="first"),q=8,
+                             duplicates="drop",labels=False)
+                tab=pd.DataFrame({"prob":prob,"truth":actual,"bin":bins}).groupby("bin").mean()
+                ax.plot(tab.prob,tab.truth,marker="o",label=model)
+            ax.plot([0,1],[0,1],"--",color="black",lw=.7)
+            ax.set(xlim=(0,1),ylim=(0,1),xlabel="Mean predicted upper-tier probability",
+                   ylabel="Observed upper-tier fraction",title="Upper-tier calibration / "+scheme)
+            ax.legend(fontsize=8)
+        fig.tight_layout();fig.savefig(out/"04_upper_tier_probability_calibration.png",dpi=150)
+        plt.close(fig)
+    return sorted(str(p) for p in out.glob("*.png"))
+
