@@ -83,11 +83,30 @@ class TestKaggleReferences(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);mounted=root/"input/mounted"
             build(mounted)
-            (mounted/M86/"runs/i5_test/oof_predictions_PRIVATE.parquet").write_bytes(b"bad")
+            # Corrupt the content WITHOUT changing its length, so the
+            # SHA-256 check (not the earlier size check) must catch it.
+            target=mounted/M86/"runs/i5_test/oof_predictions_PRIVATE.parquet"
+            original=target.read_bytes()
+            tampered=bytes([original[0]^1])+original[1:]
+            assert len(tampered)==len(original) and tampered!=original
+            target.write_bytes(tampered)
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 with self.assertRaises(FileNotFoundError):
                     bootstrap_frozen_references(root/"workspace",FOLD_HASH,root/"input")
             self.assertIn("SHA256",printed.getvalue())
+
+    def test_changed_file_size_rejected_before_sha(self):
+        # A changed file length should fail the fast size gate. It is not
+        # evidence that the stronger SHA-256 check was ever reached.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);mounted=root/"input/mounted"
+            build(mounted)
+            target=mounted/M86/"runs/i5_test/oof_predictions_PRIVATE.parquet"
+            target.write_bytes(b"bad")
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                with self.assertRaises(FileNotFoundError):
+                    bootstrap_frozen_references(root/"workspace",FOLD_HASH,root/"input")
+            self.assertIn("Missing/changed mounted reference",printed.getvalue())
 
     def test_verify_existing_original_zip_instead_of_asking_again(self):
         with tempfile.TemporaryDirectory() as td:
