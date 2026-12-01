@@ -143,3 +143,30 @@ Private QA outputs under `event_cache/<fp>/qa/` include:
 A 54.40% validity rate is a **research quality limitation**, not a claim that
 45.60% of children answered incorrectly. Review reasons and manually verified
 child-window samples before interpreting event-model attention or error types.
+
+## Training throughput and fold progress (December 2026)
+
+M8.11 FULL performs 100 original outer folds and fits **two** separate models
+(event+screen and event-only) per fold. Each model performs an inner school-held-out
+epoch selection and then a train-only refit. Five minutes without a new outer-fold
+line is therefore not, by itself, evidence of a deadlock.
+
+Performance changes:
+- One shared `PatchStore` survives fit/holdout/refit and outer folds in the same
+  Python process; the default retains up to 160 decompressed NPZ shards
+  (the current TRAIN cache has 154). The tensors are observational only;
+  student outcome/item labels are *not* cached here.
+- `M811_PATCH_CACHE_SHARDS` can be lowered to 64 or 32 if available RAM is
+  constrained; lower settings may increase decompression overhead.
+- `M811_PROGRESS_EVERY` defaults to 3 and controls epoch-level logging.
+  A batch progress line is emitted during epochs lasting longer than ~30 seconds.
+- The original `run_event_only=True`, 100-fold contract, inner grouping, item
+  label isolation, and outer-fold checkpointing are unchanged.
+- Existing completed event-extraction shards are unaffected. Updating the
+  **training source** changes the experiment's source fingerprint and therefore
+  uses a **new FULL run directory**. Do not assume model checkpoints written
+  under another source hash can be reused.
+- Committing updated source to GitHub does not change Python code already
+  loaded in an actively running Colab process. To use the new cache/logging
+  behavior, load the current branch in a new runtime; otherwise let the
+  already-running job continue.
