@@ -304,9 +304,10 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
 
 
 class PatchStore:
-    """On-demand per-shard NPZ, bounded LRU to avoid reconstructing giant arrays."""
-    def __init__(self,root,max_open=12):
-        self.root=Path(root);self.max_open=max_open;self.cache={};self.order=[]
+    """Bounded, in-memory cache of decompressed private M8.11 spectrogram shards."""
+    def __init__(self,root,max_open=160):
+        self.root=Path(root);self.max_open=int(max_open);self.cache={};self.order=[]
+        if self.max_open<1:raise ValueError("max_open must be positive")
     def get(self,shard,row):
         shard=str(shard)
         if shard not in self.cache:
@@ -316,6 +317,22 @@ class PatchStore:
                 self.cache[shard]=(z['patches'],z['masks'],z['kinds'],z['confidences'])
             self.order.append(shard)
         return tuple(a[int(row)] for a in self.cache[shard])
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=2)
+def shared_patch_store(cache_root):
+    """Reuse one patch bank across inner-fit, inner-valid, refit and all outer folds.
+
+    With num_workers=0 (the FULL notebook default), the 154 NPZ shards can
+    remain decompressed once in RAM instead of being decoded repeatedly.
+    Set M811_PATCH_CACHE_SHARDS=32 or 64 for low-memory environments.
+    This function never stores item labels, outcomes or train/validation splits.
+    """
+    cap=int(os.environ.get('M811_PATCH_CACHE_SHARDS','160'))
+    return PatchStore(Path(cache_root).resolve(),max_open=cap)
 
 
 def finalize_event_shards(cache_root, official_train, *, strict_valid_fraction=False):
