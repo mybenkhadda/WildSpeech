@@ -1,0 +1,275 @@
+"""Private, resumable M8.11 event patch bank for ORIGINAL TRAIN clips.
+
+A cache contains no outcome labels; it MUST NOT be committed. Audio and phonetic
+cache keys are checked against the original official inventory before use.
+"""
+from __future__ import annotations
+from dataclasses import asdict,dataclass
+from pathlib import Path
+import hashlib,json,os
+import numpy as np
+import pandas as pd
+from .events import TASKS, MEL_BANDS, PATCH_FRAMES, candidate_events, mel_spectrogram,extract_patches,plot_event_atlas,atomic_json,edit_operations
+
+@dataclass
+class CacheConfig:
+    max_events:int=4
+    shard_size:int=96
+    atlas_examples:int=24
+    reextract_missing:bool=True
+    run_missing_word_asr:bool=True
+    license_review_acknowledged:bool=False
+    min_valid_fraction:float=1.0
+    seed:int=42
+
+
+def _sha(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for v in iter(lambda:f.read(1<<20),b''):h.update(v)
+    return h.hexdigest()
+
+
+def index_existing_phonetic_shards(root):
+    root=Path(root);found={}
+    for pq in sorted((root/'shards').glob('*_phonetic.parquet')):
+        npz=pq.with_suffix('.npz')
+        if not npz.is_file():raise FileNotFoundError(f'Paired tensor shard missing: {npz}')
+        x=pd.read_parquet(pq,columns=['uid','status'])
+        for z in x.itertuples(index=False):
+            uid=str(z.uid)
+            if uid in found:raise RuntimeError('Duplicate M8.7 UID across shards: '+uid)
+            if str(z.status)=='VALID':found[uid]=npz
+    return found
+
+
+def tokenize_target_registry(data, phone_repo, revision):
+    from transformers import Wav2Vec2Processor
+    from wildspeech_m87.targets import TargetRegistry
+    proc=Wav2Vec2Processor.from_pretrained(phone_repo,revision=revision,trust_remote_code=False)
+    reg=TargetRegistry(proc.tokenizer).make(data.train_clips)
+    lookup=TargetRegistry.lookups(reg)
+    return lookup,int(proc.tokenizer.pad_token_id),reg
+
+
+def word_operations(reference,predicted):
+    from wildspeech_m87.task_scorers import words
+    return [{'kind':k,'ref_index':i,'hyp_index':j,
+             'ref_word':None if i is None else words(reference)[i],
+             'hyp_word':None if j is None else words(predicted)[j],
+             'time_status':'UNLOCALIZED_WORD_ASR'}
+            for k,i,j in edit_operations(words(reference),words(predicted)) if k!='match']
+
+
+def prepare_verified_train_inventory(data, features):
+    from wildspeech_m87.contracts import clip_inventory
+    official=clip_inventory(data).query("split == 'train'").reset_index(drop=True)
+    if official.uid.duplicated().any():raise RuntimeError('Official clip UID duplicates')
+    features=features.copy()
+    if 'uid' not in features:raise ValueError('M87 features lack uid')
+    if features.uid.astype(str).duplicated().any():raise RuntimeError('M87 cache duplicated UID')
+    f=features[features.uid.astype(str).isin(set(official.uid))].copy()
+    if 'status' not in f:f['status']='VALID'
+    check_cols=['uid','split','filename','subject_id','task','expected_text']
+    for c in check_cols:
+        if c not in f:raise ValueError(f'M87 cache misses identity column {c}')
+    j=official[check_cols].merge(f[check_cols],on='uid',how='left',suffixes=('_official','_cached'),validate='one_to_one')
+    for c in check_cols[1:]:
+        available=j[c+'_cached'].notna()
+        mismatch=available & j[c+'_official'].astype(str).ne(j[c+'_cached'].astype(str))
+        if mismatch.any():raise RuntimeError(f'M87/official identity mismatch: {c}, {int(mismatch.sum())} rows')
+    if set(f.uid)-set(official.uid):raise RuntimeError('Unexpected training-cache UID')
+    return official
+
+
+def make_audio_source(train_tar='',train_audio_dir='',index_dir=None):
+    from wildspeech_m87.audio_io import AudioSource
+    if bool(train_tar)==bool(train_audio_dir):
+        raise ValueError('Provide exactly one TRAIN_TAR or TRAIN_AUDIO_DIR (original private audio).')
+    return AudioSource(train_tar,train_audio_dir,index_dir)
+
+
+def build_event_cache(data,phonetic_features,m87_root,output_dir,
+                      train_tar='',train_audio_dir='',phone_revision='',word_revision='',
+                      config=CacheConfig()):
+    """Build all-original-training-clip spectrogram patches and candidate events.
+
+    Strict on source IDs, phonetic revisions, and full train coverage. Re-extract
+    only missing tensors using the same pinned M8.7 model if opted in. Word ASR
+    is never conditioned on the reference string. Intermediate shards are resumed.
+    """
+    from wildspeech_m87.contracts import PHONE_REPO,WORD_REPO
+    from wildspeech_m87.targets import normalize_text
+    from wildspeech_m87.phonetic_asr import PhoneticASR
+    from wildspeech_m87.word_asr import WordASR
+    if config.max_events<1 or config.shard_size<1:raise ValueError('Bad cache config')
+    if (config.reextract_missing or config.run_missing_word_asr) and not config.license_review_acknowledged:
+        raise PermissionError('Set license_review_acknowledged=True after reviewing exact model licenses/rules.')
+    if not phone_revision or len(phone_revision)<40:raise ValueError('Provide pinned 40-character M8.7 phonetic revision')
+    base=Path(output_dir);base.mkdir(parents=True,exist_ok=True)
+    original=prepare_verified_train_inventory(data,phonetic_features)
+    f=phonetic_features.set_index('uid',drop=False)
+    targets,blank,registry=tokenize_target_registry(data,PHONE_REPO,phone_revision)
+    original=original.sort_values('uid').reset_index(drop=True)
+    source=make_audio_source(train_tar,train_audio_dir,base/'tar_index.parquet' if train_tar else None)
+    shard_map=index_existing_phonetic_shards(m87_root)
+    provenance={'version':'M811_EVENT_CACHE_V1','config':asdict(config),
+                'official_clips':len(original),'phone_revision':phone_revision,
+                'word_revision':word_revision,'model':PHONE_REPO,
+                'reference_source':str(data.root),'source_cache':str(m87_root),
+                'inventory_uid_sha':hashlib.sha256('\n'.join(original.uid).encode()).hexdigest(),
+                'audio_source':str(train_tar or train_audio_dir)}
+    fp=hashlib.sha256(json.dumps(provenance,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    root=base/fp
+    root.mkdir(parents=True,exist_ok=True)
+    manifest=root/'manifest.json'
+    if manifest.is_file() and json.loads(manifest.read_text())!=provenance:
+        raise RuntimeError('Cache fingerprint collision')
+    atomic_json(manifest,provenance)
+    # Lazy-load the huge neural models ONLY when needed; cached evidence is fast.
+    phone=None;word=None;vad=None;word_cache={}
+    if 'word_transcript' in f:
+        word_cache={str(i):str(v) for i,v in f.word_transcript.dropna().items() if str(v).strip()}
+    if config.run_missing_word_asr and not word_revision:
+        raise ValueError('Word model revision required when missing-word-ASR is enabled')
+    qa_examples=0
+    for start in range(0,len(original),config.shard_size):
+        chunk=original.iloc[start:start+config.shard_size]
+        key=f'{start//config.shard_size:05d}'
+        pq=root/'shards'/f'{key}.parquet';npz=root/'shards'/f'{key}.npz'
+        if pq.is_file() and npz.is_file():
+            previous=pd.read_parquet(pq)
+            if len(previous)!=len(chunk) or previous.uid.tolist()!=chunk.uid.tolist():
+                raise RuntimeError('Resumed shard has incompatible UIDs: '+key)
+            print(f'[M811 event cache] shard {key} REUSED',flush=True);continue
+        rec=[];patches=[];masks=[];kinds=[];confidences=[];one_shard={};pending_words=[]
+        for row in chunk.itertuples(index=False):
+            uid=str(row.uid);target=targets.get((str(row.task),normalize_text(row.expected_text)),{})
+            existing=f.loc[uid] if uid in f.index else None
+            wave,sr,audio_sha,original_sr=source.decode(row.filename)
+            logp=None; status='VALID';failure=''
+            if uid in shard_map:
+                path=shard_map[uid]
+                if path not in one_shard:
+                    # one M87 shard per ~48 clips; cap open decompressed data via shard-level scope
+                    one_shard[path]=np.load(path,allow_pickle=False)
+                k='posterior_'+uid
+                if k not in one_shard[path]:raise RuntimeError(f'M87 tensor key absent: {k}')
+                logp=np.asarray(one_shard[path][k],dtype=np.float32)
+                if existing is not None and str(existing.get('phonetic_revision',phone_revision))!=phone_revision:
+                    raise RuntimeError('M87 pinned phonetic revision mismatch for '+uid)
+            elif config.reextract_missing:
+                if phone is None:phone=PhoneticASR(repo=PHONE_REPO,revision=phone_revision)
+                logp=phone.infer_one(wave).logprobs
+            else:
+                status='MISSING_POSTERIOR';failure='No cached phonetic tensor; reextract_missing=False'
+            start_s=0.;end_s=len(wave)/sr
+            is_candidate=False
+            if existing is not None and 'response_start_s' in f and 'response_end_s' in f:
+                a,b=existing.get('response_start_s'),existing.get('response_end_s')
+                if pd.notna(a) and pd.notna(b) and 0<=float(a)<float(b)<=end_s+1e-3:
+                    start_s=float(a);end_s=min(end_s,float(b));is_candidate=True
+            if not is_candidate and logp is not None and target.get('valid',False):
+                from wildspeech_m87.vad_quality import VAD
+                from wildspeech_m87.child_localizer import localize
+                if vad is None:vad=VAD(method='silero')
+                loc=localize(uid,str(row.task),vad.segments(wave,sr),logp,len(wave)/sr,
+                             target['ids'],blank)
+                if not bool(loc.get('no_child_response',True)):
+                    a,b=float(loc['response_start_s']),float(loc['response_end_s'])
+                    if 0<=a<b<=end_s+1e-3:
+                        start_s=a;end_s=min(end_s,b);is_candidate=True
+            usable=bool(target.get('valid',False) and logp is not None and is_candidate)
+            events=[]
+            if usable:
+                events=candidate_events(logp,target['ids'],blank,len(wave)/sr,
+                    start_s,end_s,config.max_events,uid=uid,task=row.task)
+            elif status=='VALID':
+                status=('UNVERIFIED_CHILD_WINDOW' if logp is not None and target.get('valid',False) else 'TARGET_UNMAPPED')
+                failure=('No candidate child-only window' if status=='UNVERIFIED_CHILD_WINDOW'
+                         else str(target.get('reason','UNKNOWN')))
+            # Always retain a context patch for invalid/missing phonetic evidence;
+            # corresponding validity mask is False so it cannot fake an error.
+            if not events:events=[{'uid':uid,'task':row.task,'kind':'context_unverified',
+                    'start_s':start_s,'end_s':end_s,'human_verified':False,
+                    'inferred_gap':False,'posterior_confidence':None}]
+            spec=mel_spectrogram(wave,sr)
+            arr=extract_patches(spec,events,sr)
+            arr=arr[:config.max_events]
+            block=np.zeros((config.max_events,MEL_BANDS,PATCH_FRAMES),np.float16)
+            mask=np.zeros(config.max_events,bool)
+            block[:len(arr)]=arr.astype(np.float16)
+            mask[:len(arr)]=bool(usable)
+            patches.append(block);masks.append(mask)
+            kind_map={'context_no_discrepancy':1,'substitution':2,'deletion':3,'insertion':4,'context_unverified':5}
+            kv=np.zeros(config.max_events,np.int16);cv=np.zeros(config.max_events,np.float32)
+            for ii,e in enumerate(events[:config.max_events]):
+                kv[ii]=kind_map.get(e['kind'],0)
+                cv[ii]=float(e.get('posterior_confidence') or 0.)
+                if not np.isfinite(cv[ii]):cv[ii]=0.
+            kinds.append(kv);confidences.append(cv)
+            transcript=word_cache.get(uid,'')
+            if not transcript and config.run_missing_word_asr and row.task=='sentence_repetition' and is_candidate:
+                section=wave[max(0,int(start_s*sr)):min(len(wave),int(end_s*sr))]
+                if len(section)>sr//4:pending_words.append((len(rec),section))
+            word_edits=(word_operations(row.expected_text,transcript) if transcript else [])
+            rec.append({'uid':uid,'subject_id':str(row.subject_id),'task':str(row.task),
+                'filename':str(row.filename),'expected_text':str(row.expected_text),
+                'word_transcript':str(transcript),'word_asr_available':bool(transcript),
+                'word_edits_json':json.dumps(word_edits),
+                'events_json':json.dumps(events),'n_events':len(events),
+                'n_discrepancies':sum(e['kind']!='context_no_discrepancy' for e in events),
+                'status':status,'failure':failure,'child_candidate':is_candidate,
+                'child_human_verified':False,'original_sr':int(original_sr),
+                'audio_sha256':audio_sha,'source':'EXISTING_M87' if uid in shard_map else 'REEXTRACTED_M87',
+                'shard':key,'shard_row':len(rec)})
+            if qa_examples<config.atlas_examples and len(events) and qa_examples%3==0:
+                plot_event_atlas(wave,spec,events,root/'qa'/(uid+'_PRIVATE.png'),sr,
+                    title=f'{str(row.task)} | {uid[:15]} | UNVERIFIED CHILD WINDOW')
+            qa_examples+=1
+        if pending_words:
+            if word is None:word=WordASR(repo=WORD_REPO,revision=word_revision,batch_size=4)
+            for off in range(0,len(pending_words),4):
+                batch=pending_words[off:off+4]
+                spoken=word.transcribe([z[1] for z in batch],sr=16000)
+                if len(spoken)!=len(batch):raise RuntimeError('Word ASR changed batch order')
+                for (i,_),hyp in zip(batch,spoken):
+                    rec[i]['word_transcript']=str(hyp['word_transcript'])
+                    rec[i]['word_asr_available']=bool(rec[i]['word_transcript'])
+                    rec[i]['word_edits_json']=json.dumps(word_operations(
+                        rec[i]['expected_text'],rec[i]['word_transcript']))
+        for obj in one_shard.values():obj.close()
+        pq.parent.mkdir(parents=True,exist_ok=True)
+        temp=npz.with_name(npz.stem+'.partial.npz')
+        np.savez_compressed(temp,patches=np.stack(patches),masks=np.stack(masks),kinds=np.stack(kinds),confidences=np.stack(confidences))
+        os.replace(temp,npz)
+        tmppq=pq.with_name(pq.name+'.partial');pd.DataFrame(rec).to_parquet(tmppq,index=False);os.replace(tmppq,pq)
+        print(f'[M811 event cache] shard {key} SAVED {len(rec)} clips',flush=True)
+    frames=[pd.read_parquet(p) for p in sorted((root/'shards').glob('*.parquet'))]
+    if not frames:raise RuntimeError('Empty event cache')
+    index=pd.concat(frames,ignore_index=True)
+    if index.uid.tolist()!=original.uid.tolist():raise RuntimeError('Event-cache UID ordering or coverage mismatch')
+    fraction=float(index.status.eq('VALID').mean())
+    if fraction+1e-9<config.min_valid_fraction:
+        raise RuntimeError(f'Only {fraction:.2%} valid event evidence; required {config.min_valid_fraction:.2%}. '
+                           'Inspect cache status and missing targets rather than masking gaps silently.')
+    q=root/'clips_PRIVATE.parquet';index.to_parquet(q,index=False)
+    atomic_json(root/'qa'/'coverage_PRIVATE.json',{'n_clips':len(index),'status':index.status.value_counts().to_dict(),
+        'word_asr_coverage':int(index.word_asr_available.sum()),'candidate_child_windows':int(index.child_candidate.sum()),
+        'human_verified_child_windows':int(index.child_human_verified.sum()),'cache_fingerprint':fp})
+    return root,index
+
+
+class PatchStore:
+    """On-demand per-shard NPZ, bounded LRU to avoid reconstructing giant arrays."""
+    def __init__(self,root,max_open=12):
+        self.root=Path(root);self.max_open=max_open;self.cache={};self.order=[]
+    def get(self,shard,row):
+        shard=str(shard)
+        if shard not in self.cache:
+            if len(self.order)>=self.max_open:
+                old=self.order.pop(0);self.cache.pop(old,None)
+            with np.load(self.root/'shards'/(shard+'.npz'),allow_pickle=False) as z:
+                self.cache[shard]=(z['patches'],z['masks'],z['kinds'],z['confidences'])
+            self.order.append(shard)
+        return tuple(a[int(row)] for a in self.cache[shard])
