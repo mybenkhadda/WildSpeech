@@ -31,14 +31,26 @@ Supported environment variables:
 | `M811_TRAIN_AUDIO_DIR` | Private original WAV directory, alternative to TAR |
 | `M811_PHONE_REVISION` | Immutable 40-character M8.7 Pasketti phonetic model SHA (auto-read from M8.7 manifest if possible) |
 | `M811_WORD_REVISION` | Pasketti/Qwen word model commit SHA (auto-read from cache or pinned via Hugging Face before running new ASR) |
-| `M811_LICENSE_REVIEWED=1` | **User-controlled** confirmation that exact external model licenses and competition rules were reviewed |
+| `M811_LICENSE_REVIEWED=1` | **User-controlled** confirmation after reviewing exact external model licenses and competition rules; required only if new inference is actually requested |
 | `M811_REEXTRACT_MISSING=1` | Re-infer missing train CTC posteriors from original WAV using pinned phonetic model; default 1 |
-| `M811_RUN_WORD_ASR=1` | Run missing unprompted sentence-repetition ASR on candidate responses; default 1 |
+| `M811_RUN_WORD_ASR=1` | **Opt-in** to new unprompted sentence-repetition ASR; **default 0** (reuse cached transcripts; no new ASR) |
 | `M811_DEVICE` | `cuda:0` or `cpu`; defaults to GPU where available |
 | `M811_EPOCHS` | Max epochs *inside every outer training fold*; defaults 18 |
 | `M811_BATCH_STUDENTS` | Student batch size, default 12 |
 
 The notebook requires the available original private audio, *not* only M8.10 pooled WavLM numbers. M8.7 cached frame posteriors are reused only after UID/revision and, when available, audio SHA validation. Missing posterior tensors trigger an explicit re-extraction decision. Model licenses are never automatically acknowledged by code. A model snapshot must be accessible in the Colab/Kaggle environment before downloading it.
+
+## Cached-only execution and model permissions (2026-12-01 hotfix)
+
+A complete M8.7 phonetic cache (14,704/14,704) requires **no further phonetic inference**. Previously, `M811_RUN_WORD_ASR=1` was the default and required license review even when you intended to reuse cached posteriors; `M811_REEXTRACT_MISSING=1` was also checked without considering actual missingness. Now the notebook computes exact training phonetic/word-ASR coverage first and defaults to **no new word ASR**. It will run all 100 original CV folds using cached transcripts and available phonetic evidence, with missing ASR kept as missingness. If you explicitly want to extract missing word transcripts, in a private runtime after reviewing licenses/rules, set:
+
+```python
+import os
+os.environ['M811_RUN_WORD_ASR']='1'
+os.environ['M811_LICENSE_REVIEWED']='1'  # only after genuine review
+```
+
+`M811_REEXTRACT_MISSING=1` does not request any phonetic model execution if all training posteriors are already cached. The source-level guard now activates only if a model would actually be instantiated. New external inference without acknowledgement continues to fail closed. The full folds and input identity checks are unchanged.
 
 ## Validation rules
 
