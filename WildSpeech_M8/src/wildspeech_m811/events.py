@@ -90,7 +90,7 @@ def candidate_events(logp, target_ids, blank, duration_s, response_start_s=0.,
                     'posterior_confidence':conf,'inferred_gap':inferred,'human_verified':False})
     # preserve diversity and deterministic temporal coverage; do not use item labels
     res=sorted(res,key=lambda z:(z['start_s'],z['kind']))
-    if len(res)>max_events:
+    if max_events is not None and len(res)>max_events:
         chosen=np.linspace(0,len(res)-1,max_events).round().astype(int)
         res=[res[i] for i in chosen]
     if not res:
