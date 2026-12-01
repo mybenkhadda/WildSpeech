@@ -13,7 +13,7 @@ from .events import TASKS, MEL_BANDS, PATCH_FRAMES, candidate_events, mel_spectr
 
 @dataclass
 class CacheConfig:
-    max_events:int=4
+    max_events:int=8
     shard_size:int=96
     atlas_examples:int=24
     reextract_missing:bool=True
@@ -113,12 +113,19 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
     original=original.sort_values('uid').reset_index(drop=True)
     source=make_audio_source(train_tar,train_audio_dir,base/'tar_index.parquet' if train_tar else None)
     shard_map=index_existing_phonetic_shards(m87_root)
+    m87_manifest=Path(m87_root)/'manifests'/'extraction.json'
+    if m87_manifest.is_file():
+        pinned=json.loads(m87_manifest.read_text()).get('resolved_phonetic_revision','')
+        if pinned and pinned!=phone_revision:
+            raise RuntimeError('M8.7 immutable phonetic revision changed; refuse cached logits')
     provenance={'version':'M811_EVENT_CACHE_V1','config':asdict(config),
                 'official_clips':len(original),'phone_revision':phone_revision,
                 'word_revision':word_revision,'model':PHONE_REPO,
                 'reference_source':str(data.root),'source_cache':str(m87_root),
                 'inventory_uid_sha':hashlib.sha256('\n'.join(original.uid).encode()).hexdigest(),
-                'audio_source':str(train_tar or train_audio_dir)}
+                'audio_source':str(train_tar or train_audio_dir),
+                'audio_tar_sha256':_sha(train_tar) if train_tar else None,
+                'm87_extract_manifest_sha256':_sha(m87_manifest) if m87_manifest.is_file() else None}
     fp=hashlib.sha256(json.dumps(provenance,sort_keys=True,default=str).encode()).hexdigest()[:20]
     root=base/fp
     root.mkdir(parents=True,exist_ok=True)
@@ -147,6 +154,9 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
             uid=str(row.uid);target=targets.get((str(row.task),normalize_text(row.expected_text)),{})
             existing=f.loc[uid] if uid in f.index else None
             wave,sr,audio_sha,original_sr=source.decode(row.filename)
+            if existing is not None and pd.notna(existing.get('audio_sha256',np.nan)):
+                if str(existing.get('audio_sha256'))!=audio_sha:
+                    raise RuntimeError('M8.7 cached audio SHA differs from original training WAV for '+uid)
             logp=None; status='VALID';failure=''
             if uid in shard_map:
                 path=shard_map[uid]
@@ -180,10 +190,14 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
                     if 0<=a<b<=end_s+1e-3:
                         start_s=a;end_s=min(end_s,b);is_candidate=True
             usable=bool(target.get('valid',False) and logp is not None and is_candidate)
-            events=[]
+            all_events=[];events=[]
             if usable:
-                events=candidate_events(logp,target['ids'],blank,len(wave)/sr,
-                    start_s,end_s,config.max_events,uid=uid,task=row.task)
+                all_events=candidate_events(logp,target['ids'],blank,len(wave)/sr,
+                    start_s,end_s,None,uid=uid,task=row.task)
+                events=all_events
+                if len(events)>config.max_events:
+                    ix=np.linspace(0,len(events)-1,config.max_events).round().astype(int)
+                    events=[events[int(i)] for i in ix]
             elif status=='VALID':
                 status=('UNVERIFIED_CHILD_WINDOW' if logp is not None and target.get('valid',False) else 'TARGET_UNMAPPED')
                 failure=('No candidate child-only window' if status=='UNVERIFIED_CHILD_WINDOW'
@@ -193,6 +207,7 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
             if not events:events=[{'uid':uid,'task':row.task,'kind':'context_unverified',
                     'start_s':start_s,'end_s':end_s,'human_verified':False,
                     'inferred_gap':False,'posterior_confidence':None}]
+            if not all_events:all_events=events
             spec=mel_spectrogram(wave,sr)
             arr=extract_patches(spec,events,sr)
             arr=arr[:config.max_events]
@@ -217,14 +232,16 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
                 'filename':str(row.filename),'expected_text':str(row.expected_text),
                 'word_transcript':str(transcript),'word_asr_available':bool(transcript),
                 'word_edits_json':json.dumps(word_edits),
-                'events_json':json.dumps(events),'n_events':len(events),
-                'n_discrepancies':sum(e['kind']!='context_no_discrepancy' for e in events),
+                'events_json':json.dumps(all_events),'n_events':len(events),
+                'n_all_candidates':len(all_events),'events_discarded_for_model':max(0,len(all_events)-len(events)),
+                'n_discrepancies':sum(e['kind'] not in ('context_no_discrepancy','context_unverified')
+                                       for e in all_events),
                 'status':status,'failure':failure,'child_candidate':is_candidate,
                 'child_human_verified':False,'original_sr':int(original_sr),
                 'audio_sha256':audio_sha,'source':'EXISTING_M87' if uid in shard_map else 'REEXTRACTED_M87',
                 'shard':key,'shard_row':len(rec)})
             if qa_examples<config.atlas_examples and len(events) and qa_examples%3==0:
-                plot_event_atlas(wave,spec,events,root/'qa'/(uid+'_PRIVATE.png'),sr,
+                plot_event_atlas(wave,spec,all_events,root/'qa'/(uid+'_PRIVATE.png'),sr,
                     title=f'{str(row.task)} | {uid[:15]} | UNVERIFIED CHILD WINDOW')
             qa_examples+=1
         if pending_words:
@@ -255,7 +272,11 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
                            'Inspect cache status and missing targets rather than masking gaps silently.')
     q=root/'clips_PRIVATE.parquet';index.to_parquet(q,index=False)
     atomic_json(root/'qa'/'coverage_PRIVATE.json',{'n_clips':len(index),'status':index.status.value_counts().to_dict(),
-        'word_asr_coverage':int(index.word_asr_available.sum()),'candidate_child_windows':int(index.child_candidate.sum()),
+        'word_asr_coverage':int(index.word_asr_available.sum()),
+        'all_event_candidates':int(index.n_all_candidates.sum()),
+        'model_event_patches':int(index.n_events.sum()),
+        'model_event_discarded':int(index.events_discarded_for_model.sum()),
+        'candidate_child_windows':int(index.child_candidate.sum()),
         'human_verified_child_windows':int(index.child_human_verified.sum()),'cache_fingerprint':fp})
     return root,index
 
