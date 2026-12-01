@@ -110,6 +110,7 @@ class EventStudentMIL(nn.Module):
         self.event_query=nn.Parameter(torch.randn(3,embedding_dim)*.04)
         self.clip_fuse=nn.Sequential(nn.Linear(embedding_dim+6,embedding_dim),nn.GELU(),nn.Dropout(dropout))
         self.item=nn.Linear(embedding_dim,1)
+        self.task_item=nn.Linear(embedding_dim,1)
         self.clip_query=nn.Parameter(torch.randn(3,embedding_dim)*.04)
         self.screen=nn.Sequential(nn.Linear(screen_dim,16),nn.GELU())
         self.outcome=nn.Sequential(nn.Linear(3*embedding_dim+3+16,96),nn.LayerNorm(96),
@@ -136,8 +137,9 @@ class EventStudentMIL(nn.Module):
         item_logits=self.item(clip).squeeze(-1)
         task,tw=self.pool(clip,b['clip_mask'],self.clip_query.reshape(1,3,1,-1))
         avail=b['clip_mask'].any(dim=-1).float()
+        task_logits=self.task_item(task).squeeze(-1)
         pred=self.outcome(torch.cat([task.flatten(1),avail,self.screen(screen)],dim=-1)).squeeze(-1)
-        return (pred,item_logits,ew,tw) if return_weights else (pred,item_logits)
+        return (pred,item_logits,task_logits,ew,tw) if return_weights else (pred,item_logits,task_logits)
 
 
 def _device_batch(b,device):
@@ -153,12 +155,19 @@ def _epoch(net,loader,opt,screen_by_id,y_mean,y_std,device,item_weight,train):
             ids=b['ids'];sc=torch.tensor(np.stack([screen_by_id[s] for s in ids]),device=device)
             b=_device_batch(b,device)
             y=(b['y']-y_mean)/y_std
-            out,items=net(b,sc)
+            out,items,task_logits=net(b,sc)
             loss=(out-y).square().mean()
             good=b['clip_mask'] & torch.isfinite(b['item']) & b['event_mask'].any(-1)
             if bool(good.any()):
                 loss=loss+item_weight*torch.nn.functional.binary_cross_entropy_with_logits(
                     items[good],b['item'][good].clamp(0.,1.))
+            n_good=good.sum(-1)
+            task_valid=n_good>0
+            if bool(task_valid.any()):
+                task_y=torch.nan_to_num(b['item'],nan=0.)*good.float()
+                task_y=task_y.sum(-1)/n_good.clamp_min(1).float()
+                loss=loss+.03*torch.nn.functional.binary_cross_entropy_with_logits(
+                    task_logits[task_valid],task_y[task_valid].clamp(0.,1.))
             if train:
                 opt.zero_grad(set_to_none=True);loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(),3.);opt.step()
@@ -221,10 +230,15 @@ def train_fold(data,clip_table,cache_root,train_ids,valid_ids,config=ModelConfig
         for batch in loader(ds_val):
             sid=batch['ids'];sc=torch.tensor(np.stack([val_screen[s] for s in sid]),device=device)
             b=_device_batch(batch,device)
-            p,items,ew,cw=final(b,sc,return_weights=True)
+            p,items,task_logits,ew,cw=final(b,sc,return_weights=True)
+            abilities=torch.sigmoid(task_logits).cpu().numpy()
             pred.extend(zip(sid,(mu+sd*p.cpu().numpy()).tolist()))
             for i,u in enumerate(sid):
-                diagnostic.append({'subject_id':u,'task_attention_entropy':float(
+                diagnostic.append({'subject_id':u,
+                    'blending_item_ability':float(abilities[i,0]),
+                    'deletion_item_ability':float(abilities[i,1]),
+                    'sentence_repetition_item_ability':float(abilities[i,2]),
+                    'task_attention_entropy':float(
                     -(cw[i].clamp_min(1e-9)*cw[i].clamp_min(1e-9).log()).sum(-1).mean().cpu()),
                     'event_attention_entropy':float(
                     -(ew[i].clamp_min(1e-9)*ew[i].clamp_min(1e-9).log()).sum(-1).mean().cpu())})
