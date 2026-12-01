@@ -144,29 +144,45 @@ A 54.40% validity rate is a **research quality limitation**, not a claim that
 45.60% of children answered incorrectly. Review reasons and manually verified
 child-window samples before interpreting event-model attention or error types.
 
-## Training throughput and fold progress (December 2026)
+## M8.11 fast FULL backend — GPU-resident learned 8×8 spectral MIL
 
-M8.11 FULL performs 100 original outer folds and fits **two** separate models
-(event+screen and event-only) per fold. Each model performs an inner school-held-out
-epoch selection and then a train-only refit. Five minutes without a new outer-fold
-line is therefore not, by itself, evidence of a deadlock.
+The original 32×48 pixel-CNN FULL run can be prohibitively slow on Colab:
+for example, 2 of 100 folds after two hours would imply roughly 100 hours if
+throughput stayed constant. To address this, the notebook now defaults to an
+**explicit, separate** `spectral_fast` research arm, preserving the 100 original
+student/school CV folds and all training clips. Its results **cannot** be
+presented as the original pixel-CNN architecture.
 
-Performance changes:
-- One shared `PatchStore` survives fit/holdout/refit and outer folds in the same
-  Python process; the default retains up to 160 decompressed NPZ shards
-  (the current TRAIN cache has 154). The tensors are observational only;
-  student outcome/item labels are *not* cached here.
-- `M811_PATCH_CACHE_SHARDS` can be lowered to 64 or 32 if available RAM is
-  constrained; lower settings may increase decompression overhead.
-- `M811_PROGRESS_EVERY` defaults to 3 and controls epoch-level logging.
-  A batch progress line is emitted during epochs lasting longer than ~30 seconds.
-- The original `run_event_only=True`, 100-fold contract, inner grouping, item
-  label isolation, and outer-fold checkpointing are unchanged.
-- Existing completed event-extraction shards are unaffected. Updating the
-  **training source** changes the experiment's source fingerprint and therefore
-  uses a **new FULL run directory**. Do not assume model checkpoints written
-  under another source hash can be reused.
-- Committing updated source to GitHub does not change Python code already
-  loaded in an actively running Colab process. To use the new cache/logging
-  behavior, load the current branch in a new runtime; otherwise let the
-  already-running job continue.
+- `M811_BACKEND=spectral_fast` (default): build a **label-blind** feature bank
+  by deterministic 8×8 averaging of each cached 32×48 log-mel event image,
+  once across the full official TRAIN set. No phonetic model, audio decoding,
+  label statistics, PCA, screen labels, or median pooling is used in this
+  construction. Unusable event masks are preserved exactly.
+- Inside each frozen outer fold, train a **new spectral MLP** on those images
+  plus two learned task-conditioned attention levels and train-only item
+  supervision. This still learns event representations and selects informative
+  events; only the pixel-level CNN convolution is replaced.
+- The `event+screen` and `event-only` arms are **separate independently fitted
+  networks**, not a shared trunk or validation-time zero-screen shortcut.
+  Their inner school-held-out epoch selection and final training both use only
+  outer-training labels. Outer validation item labels are explicitly masked.
+- The feature bank is stored entirely in memory on `M811_DEVICE`, by default
+  `cuda:0`; the 154 cached private NPZ shards are decompressed once, instead
+  of per batch and per fold. The original event cache is reused and unchanged.
+- `M811_BATCH_STUDENTS=128` (default for fast backend) reduces the number of
+  optimizer updates relative to the original CNN batch size 12, and changes
+  the optimization scheme. `M811_EPOCHS=18` remains the same upper bound;
+  inner patience remains 5. All epochs and elapsed times are printed.
+- Select the original architecture with `M811_BACKEND=cnn` and
+  `M811_BATCH_STUDENTS=12`; this remains available and uses its own
+  independent experiment fingerprint.
+- The existing 1–2 completed CNN folds **cannot be reused as fast-model
+  predictions**. Checkpoints remain under their original run fingerprint;
+  fast FULL creates a different one. All completed 14,704 private event patches
+  and the underlying M8.7 CTC posteriors are reusable without audio processing.
+
+The speedup and leaderboard effectiveness are **not** established by the local
+synthetic tests: measure on your actual Colab GPU. The 100 original folds
+are still required for an outcome claim; no SCREEN/SMOKE results substitute for
+full CV. Missing/unverified audio evidence stays masked, with the earlier
+54.40% coverage warning reported separately.
