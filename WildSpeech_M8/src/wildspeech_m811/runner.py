@@ -266,7 +266,24 @@ def create_research_report(run_dir,clip_table,oof,metrics,diagnostics):
             ax.plot(hist.epoch,hist.inner_holdout_loss,label='Inner school-held-out loss')
             ax.set(title='Learning diagnostics: first original outer fold',xlabel='Epoch',ylabel='Loss');ax.legend()
             emit(fig,'09_inner_learning')
-    # 10: student profile: NOT an invented abilities score
+    # 10: fold-held-out task ability proxies (supervised from training-only items)
+    p_rows=[]
+    for d in diagnostics:
+        if str(d.get('fold_name','')).startswith('student_r00_'):
+            p_rows.extend(d.get('student_diagnostics',[]))
+    if p_rows:
+        profiles=pd.DataFrame(p_rows)
+        keys=('blending_item_ability','deletion_item_ability','sentence_repetition_item_ability')
+        r0=oof[oof.scheme.eq('student') & oof.repeat.eq(0)]
+        merge=r0[['subject_id','y_true']].merge(profiles[['subject_id',*keys]],on='subject_id',validate='one_to_one')
+        fig,axes=plt.subplots(1,3,figsize=(13,3.6),constrained_layout=True)
+        for ax,key in zip(axes,keys):
+            ax.scatter(merge[key],merge.y_true,s=12,alpha=.55)
+            ax.set(xlabel=key.replace('_item_ability',''),ylabel='True student outcome',
+                   title='Held-out task ability proxy')
+        emit(fig,'10_predicted_task_strengths')
+        profiles.to_csv(p/'M811_TASK_ABILITIES_PRIVATE.csv',index=False)
+    # 11: student profile: not a diagnostic or an invented clinical score
     qa={'n_clips':len(clip_table),'word_asr_fraction':float(clip_table.word_asr_available.mean()),
         'child_candidate_fraction':float(clip_table.child_candidate.mean()),
         'human_reviewed_child_n':int(clip_table.child_human_verified.sum()),
