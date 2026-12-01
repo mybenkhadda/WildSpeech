@@ -136,6 +136,16 @@ def run_full(data,folds,i5,clip_table,cache_root,output_root,model_config=ModelC
             raise RuntimeError('Nonofficial item labels in event table')
     if len(clip_table)!=len(data.train_clips):raise RuntimeError('Clip cache is incomplete')
     if not set(clip_table.subject_id.astype(str)).issubset(set(ids)):raise RuntimeError('Foreign student')
+    if model_config.backend not in ('cnn','spectral_fast'):
+        raise ValueError('Unknown FULL backend; choose cnn or spectral_fast')
+    fast_bank=None
+    fast_train=None
+    if model_config.backend=='spectral_fast':
+        from .fast_backend import FastFeatureBank,train_fold_fast
+        fast_bank=FastFeatureBank(clip_table,cache_root,ids,device=model_config.device)
+        fast_train=train_fold_fast
+        print('[M811 FULL] FAST learned 8x8 spectral encoder (distinct from pixel CNN). '
+              'All 100 frozen outer folds and both INDEPENDENT arms retained.',flush=True)
     input_signature={'model_config':asdict(model_config),'source_sha':code_sha or source_hash(),
             'fold_hash':original_fold_hash,'cache_manifest_sha':sha_file(Path(cache_root)/'manifest.json'),
             'cache_index_sha':sha_file(Path(cache_root)/'clips_PRIVATE.parquet'),
@@ -170,13 +180,21 @@ def run_full(data,folds,i5,clip_table,cache_root,output_root,model_config=ModelC
         anchor=reference_i5(i5,row,ids,labels)
         seed=int(model_config.seed)+int(row.fold)+97*int(row.repeat)+(10009 if row.scheme=='school' else 0)
         train_ids=[ids[i] for i in tr];valid_ids=[ids[i] for i in va]
-        all_pred,diag=train_fold(data,clip_table,cache_root,train_ids,valid_ids,model_config,seed,audio_only=False)
+        if fast_train is None:
+            all_pred,diag=train_fold(data,clip_table,cache_root,train_ids,valid_ids,model_config,seed,audio_only=False)
+        else:
+            all_pred,diag=fast_train(data,clip_table,cache_root,train_ids,valid_ids,
+                                    model_config,seed,audio_only=False,bank=fast_bank)
         values={'pred_I5_frozen':anchor,'pred_event_screen':all_pred,
                 'pred_I5_fusion_10':.9*anchor+.1*all_pred,
                 'pred_I5_fusion_25':.75*anchor+.25*all_pred}
         if run_event_only:
-            audio_pred,audio_diag=train_fold(data,clip_table,cache_root,train_ids,valid_ids,
-                                             model_config,seed+300000,audio_only=True)
+            if fast_train is None:
+                audio_pred,audio_diag=train_fold(data,clip_table,cache_root,train_ids,valid_ids,
+                                                 model_config,seed+300000,audio_only=True)
+            else:
+                audio_pred,audio_diag=fast_train(data,clip_table,cache_root,train_ids,valid_ids,
+                                                model_config,seed+300000,audio_only=True,bank=fast_bank)
             values['pred_event_only']=audio_pred
             diag['audio_only_best_epoch']=audio_diag['best_epoch']
         z=pd.DataFrame({'scheme':row.scheme,'repeat':int(row.repeat),'fold':int(row.fold),
