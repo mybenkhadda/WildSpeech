@@ -155,26 +155,28 @@ def _epoch(bank,net,positions,screen,labels,opt,mu,sd,item_weight,batch_size,see
             loss=(out-y).square().mean()
             if train:
                 good=b['clip_mask'] & torch.isfinite(b['item']) & b['event_mask'].any(-1)
-                if bool(good.any()):
-                    loss=loss+item_weight*torch.nn.functional.binary_cross_entropy_with_logits(
-                        items[good],b['item'][good].clamp(0,1))
+                # All-GPU reductions; do not synchronize once/twice per batch
+                # with bool(good.any()) or dynamic boolean-indexed targets.
+                target=torch.nan_to_num(b['item'],nan=0.0).clamp(0,1)
+                item_losses=torch.nn.functional.binary_cross_entropy_with_logits(
+                    items,target,reduction='none')
+                loss=loss+item_weight*(item_losses*good).sum()/good.sum().clamp_min(1)
                 task_valid=good.any(-1)
-                if bool(task_valid.any()):
-                    ny=good.sum(-1).clamp_min(1)
-                    task_y=torch.nan_to_num(b['item'],nan=0.)*good.float()
-                    task_y=task_y.sum(-1)/ny
-                    loss=loss+.03*torch.nn.functional.binary_cross_entropy_with_logits(
-                        task_logits[task_valid],task_y[task_valid].clamp(0,1))
+                task_y=(target*good).sum(-1)/good.sum(-1).clamp_min(1)
+                task_losses=torch.nn.functional.binary_cross_entropy_with_logits(
+                    task_logits,task_y.clamp(0,1),reduction='none')
+                loss=loss+.03*(task_losses*task_valid).sum()/task_valid.sum().clamp_min(1)
                 opt.zero_grad(set_to_none=True);loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(),3.)
                 opt.step()
-            losses.append(float(loss.detach()))
+            # Retain detached GPU scalar; synchronize once at epoch end.
+            losses.append(loss.detach())
             if time.monotonic()-last>=30:
                 print(f'{progress_prefix} batch {(start//batch_size)+1}/'
                       f'{(len(order)+batch_size-1)//batch_size} '
-                      f'loss={losses[-1]:.4f} elapsed={time.monotonic()-elapsed_origin:.0f}s',flush=True)
+                      f'loss={float(losses[-1]):.4f} elapsed={time.monotonic()-elapsed_origin:.0f}s',flush=True)
                 last=time.monotonic()
-    return float(np.mean(losses))
+    return float(torch.stack(losses).mean().detach().cpu())
 
 
 def train_fold_fast(data,clip_table,cache_root,train_ids,valid_ids,config,seed=42,
