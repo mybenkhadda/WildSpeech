@@ -6,13 +6,13 @@ auxiliary targets. Child-diagnostic predictions are NOT clinical diagnoses.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-import copy,random,os,time
+import copy,random
 import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import Dataset,DataLoader
 from .events import TASKS,MEL_BANDS,PATCH_FRAMES
-from .cache import shared_patch_store
+from .cache import PatchStore
 
 @dataclass(frozen=True)
 class ModelConfig:
@@ -26,6 +26,7 @@ class ModelConfig:
     seed:int=42
     num_workers:int=0
     device:str='cuda'
+    backend:str='cnn'  # 'cnn' reproduces original slow architecture; 'spectral_fast' pools 8x8 grids
 
 
 def seed_all(seed):
@@ -36,7 +37,7 @@ def seed_all(seed):
 class StudentBags(Dataset):
     def __init__(self,metadata,clip_table,cache_root,student_ids,labels=None):
         self.metadata=metadata;self.ids=list(map(str,student_ids));self.root=cache_root
-        self.store=shared_patch_store(str(cache_root))
+        self.store=PatchStore(cache_root)
         clip_table=clip_table.copy()
         clip_table.subject_id=clip_table.subject_id.astype(str)
         self.groups={}
@@ -154,9 +155,8 @@ def _device_batch(b,device):
 def _epoch(net,loader,opt,screen_by_id,y_mean,y_std,device,item_weight,train):
     net.train(train);losses=[]
     context=torch.enable_grad() if train else torch.no_grad()
-    last_status=time.monotonic()
     with context:
-        for batch_idx,b in enumerate(loader,1):
+        for b in loader:
             ids=b['ids'];sc=torch.tensor(np.stack([screen_by_id[s] for s in ids]),device=device)
             b=_device_batch(b,device)
             y=(b['y']-y_mean)/y_std
@@ -177,10 +177,6 @@ def _epoch(net,loader,opt,screen_by_id,y_mean,y_std,device,item_weight,train):
                 opt.zero_grad(set_to_none=True);loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(),3.);opt.step()
             losses.append(float(loss.detach().cpu()))
-            if time.monotonic()-last_status >= 30:
-                print(f'[M811 batch] {"train" if train else "holdout"} '
-                      f'{batch_idx}/{len(loader)} | current_loss={losses[-1]:.4f}',flush=True)
-                last_status=time.monotonic()
     return float(np.mean(losses))
 
 
@@ -195,9 +191,6 @@ def train_fold(data,clip_table,cache_root,train_ids,valid_ids,config=ModelConfig
     if config.device.startswith('cuda') and not torch.cuda.is_available():
         raise RuntimeError('CUDA selected but unavailable')
     seed_all(seed);device=config.device
-    mode='event_only' if audio_only else 'event_screen'
-    started=time.monotonic()
-    progress_every=max(1,int(os.environ.get('M811_PROGRESS_EVERY','3')))
     train_ids=list(map(str,train_ids));valid_ids=list(map(str,valid_ids))
     if set(train_ids)&set(valid_ids):raise RuntimeError('Outer fold student overlap')
     meta=data.train_students;labels=data.labels
@@ -211,9 +204,6 @@ def train_fold(data,clip_table,cache_root,train_ids,valid_ids,config=ModelConfig
         perm=np.random.default_rng(seed).permutation(len(train_ids));n=max(1,len(perm)//5)
         hold,fit=perm[:n],perm[n:];inner_scheme='STUDENT_FALLBACK'
     train_screen={k:v for k,v in zip(train_ids,s_tr)}
-    print(f'[M811 {mode}] outer train={len(train_ids)}, valid={len(valid_ids)}, '
-          f'inner fit={len(fit)}, holdout={len(hold)} ({inner_scheme}), '
-          f'epochs<={config.epochs}, batch_students={config.batch_students}',flush=True)
     ds_fit=StudentBags(meta,clip_table,cache_root,[train_ids[i] for i in fit],labels)
     ds_hold=StudentBags(meta,clip_table,cache_root,[train_ids[i] for i in hold],labels)
     ds_all=StudentBags(meta,clip_table,cache_root,train_ids,labels)
@@ -231,25 +221,14 @@ def train_fold(data,clip_table,cache_root,train_ids,valid_ids,config=ModelConfig
         trl=_epoch(net,loader(ds_fit,True),opt,train_screen,mu,sd,device,config.item_weight,True)
         vl=_epoch(net,loader(ds_hold),None,train_screen,mu,sd,device,config.item_weight,False)
         history.append({'epoch':ep,'fit_loss':trl,'inner_holdout_loss':vl})
-        if ep==1 or ep%progress_every==0 or ep==config.epochs:
-            print(f'[M811 {mode}] select {ep:02d}/{config.epochs:02d} '
-                  f'fit_loss={trl:.4f} holdout_loss={vl:.4f} '
-                  f'elapsed={time.monotonic()-started:.0f}s',flush=True)
         if vl<best-1e-4:best=vl;best_epoch=ep;pat=0
         else:pat+=1
         if pat>=config.patience:break
     seed_all(seed+987)
     final=EventStudentMIL(screen_dim=s_tr.shape[1],dropout=config.dropout).to(device)
     opt=torch.optim.AdamW(final.parameters(),lr=config.lr,weight_decay=config.weight_decay)
-    print(f'[M811 {mode}] refit all outer-training students for {best_epoch} epochs',
-          flush=True)
     for ep in range(best_epoch):
-        refit_loss=_epoch(final,loader(ds_all,True),opt,train_screen,mu,sd,
-                          device,config.item_weight,True)
-        if ep==0 or (ep+1)%progress_every==0 or ep+1==best_epoch:
-            print(f'[M811 {mode}] refit {ep+1:02d}/{best_epoch:02d} '
-                  f'fit_loss={refit_loss:.4f} elapsed={time.monotonic()-started:.0f}s',
-                  flush=True)
+        _epoch(final,loader(ds_all,True),opt,train_screen,mu,sd,device,config.item_weight,True)
     val_screen={k:v for k,v in zip(valid_ids,s_val)}
     final.eval();pred=[];diagnostic=[]
     with torch.no_grad():
@@ -270,9 +249,6 @@ def train_fold(data,clip_table,cache_root,train_ids,valid_ids,config=ModelConfig
                     -(ew[i].clamp_min(1e-9)*ew[i].clamp_min(1e-9).log()).sum(-1).mean().cpu())})
     values=dict(pred)
     if set(values)!=set(valid_ids):raise RuntimeError('Incomplete validation predictions')
-    print(f'[M811 {mode}] DONE | valid_predictions={len(valid_ids)} '
-          f'best_epoch={best_epoch} elapsed={time.monotonic()-started:.0f}s',
-          flush=True)
     return np.asarray([values[k] for k in valid_ids],float),{
         'best_epoch':best_epoch,'inner_scheme':inner_scheme,'history':history,
         'student_diagnostics':diagnostic,'item_label_usage':'OUTER_TRAIN_ONLY',
