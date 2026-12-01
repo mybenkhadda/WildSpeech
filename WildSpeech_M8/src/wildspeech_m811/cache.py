@@ -294,3 +294,70 @@ class PatchStore:
                 self.cache[shard]=(z['patches'],z['masks'],z['kinds'],z['confidences'])
             self.order.append(shard)
         return tuple(a[int(row)] for a in self.cache[shard])
+
+
+def reuse_complete_event_cache(data, event_cache_base, *, explicit=''):
+    """Reuse *fully* materialized private M8.11 patch bank without original WAV.
+
+    This is distinct from M8.7 CTC posterior reuse. Only an existing
+    event cache contains numerical log-mel patches. Enforce exact original
+    clip identities and a complete NPZ/Parquet shard contract before reuse.
+    """
+    from wildspeech_m87.contracts import clip_inventory
+    import zipfile
+    original=clip_inventory(data).query("split == 'train'").sort_values('uid').reset_index(drop=True)
+    desired_sha=hashlib.sha256('\n'.join(original.uid.astype(str)).encode()).hexdigest()
+    base=Path(event_cache_base)
+    candidates=([Path(explicit)] if explicit else sorted(p for p in base.iterdir() if p.is_dir())
+                if base.is_dir() else [])
+    valid=[];invalid=[]
+    for candidate in candidates:
+        candidate=Path(candidate)
+        manifest=candidate/'manifest.json';parquet=candidate/'clips_PRIVATE.parquet'
+        if not manifest.is_file() or not parquet.is_file():
+            if explicit:invalid.append(f'{candidate}: no manifest/clips_PRIVATE.parquet')
+            continue
+        try:
+            meta=json.loads(manifest.read_text())
+            if meta.get('version')!='M811_EVENT_CACHE_V1' or meta.get('inventory_uid_sha')!=desired_sha:
+                raise ValueError('Frozen original UID fingerprint mismatch')
+            clips=pd.read_parquet(parquet)
+            if len(clips)!=len(original) or clips.uid.tolist()!=original.uid.tolist():
+                raise ValueError('Clip coverage/order mismatch')
+            for key in ('uid','subject_id','task','filename','expected_text'):
+                if key not in clips:raise ValueError('Missing field '+key)
+            for key in ('subject_id','task','filename','expected_text'):
+                a=clips[key].fillna('').astype(str).to_numpy()
+                b=original[key].fillna('').astype(str).to_numpy()
+                if not np.array_equal(a,b):raise ValueError('Original identity mismatch '+key)
+            for key in ('shard','shard_row','status','events_json'):
+                if key not in clips:raise ValueError('Missing feature '+key)
+            fraction=float(clips.status.eq('VALID').mean())
+            minimum=float(meta.get('config',{}).get('min_valid_fraction',.60))
+            if fraction+1e-9 < minimum:
+                raise ValueError(f'Cached valid fraction {fraction:.3f} below original {minimum:.3f}')
+            for shard,g in clips.groupby('shard'):
+                pq=candidate/'shards'/(str(shard)+'.parquet')
+                npz=candidate/'shards'/(str(shard)+'.npz')
+                if not pq.is_file() or not npz.is_file():raise ValueError('Missing paired shard '+str(shard))
+                if sorted(g.shard_row.astype(int).tolist())!=list(range(len(g))):
+                    raise ValueError('Invalid shard row index '+str(shard))
+                # Validate NPZ directory/keys and a small mask tensor, avoiding
+                # decompression of the large spectrogram patches at bootstrap.
+                with np.load(npz,allow_pickle=False) as z:
+                    if not {'patches','masks','kinds','confidences'}.issubset(z.files):
+                        raise ValueError('Incomplete patch tensor shard '+str(shard))
+                    masks=z['masks']
+                    if masks.shape[0]!=len(g):
+                        raise ValueError('Patch/Parquet row count mismatch '+str(shard))
+            # Metadata and NPZ payloads are verified before accepting COMPLETE.
+
+            valid.append((candidate,clips))
+        except (OSError,KeyError,ValueError,RuntimeError,zipfile.BadZipFile) as exc:
+            invalid.append(f'{candidate}: {exc}')
+    if len(valid)>1:raise RuntimeError('Multiple complete M8.11 caches found; set M811_EVENT_CACHE_ROOT. '
+                                      'Candidates: '+str([str(p) for p,_ in valid]))
+    if not valid:
+        if explicit:raise RuntimeError('Explicit event cache is not complete or compatible: '+str(invalid))
+        return None,None
+    return valid[0]
