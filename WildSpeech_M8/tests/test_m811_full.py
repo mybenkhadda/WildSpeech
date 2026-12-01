@@ -45,8 +45,8 @@ def test_model_mil_masks():
         'confidence':torch.zeros(2,3,2,3),
         'clip_mask':torch.tensor([[[1,0],[1,0],[1,0]]]*2,dtype=torch.bool),
         'clip_aux':torch.zeros(2,3,2,6)}
-    y,item,w1,w2=model(b,torch.zeros(2,8),return_weights=True)
-    assert y.shape==(2,) and item.shape==(2,3,2)
+    y,item,task_logits,w1,w2=model(b,torch.zeros(2,8),return_weights=True)
+    assert y.shape==(2,) and item.shape==(2,3,2) and task_logits.shape==(2,3)
     assert torch.allclose(w1.sum(-1)[b['event_mask'].any(-1)],torch.ones(6),atol=1e-6)
     assert torch.allclose(w2.sum(-1),torch.ones(2,3),atol=1e-6)
     assert torch.isfinite(y).all()
