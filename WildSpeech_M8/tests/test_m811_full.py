@@ -94,3 +94,27 @@ def test_synthetic_training_fold(tmp_path):
     prediction,diag=train_fold(data,pd.DataFrame(rows),root,ids[:11],ids[11:],cfg,seed=2)
     assert len(prediction)==3 and np.isfinite(prediction).all()
     assert diag['inner_scheme']=='SCHOOL'
+
+
+def test_cached_only_inference_plan_requires_no_new_models():
+    from wildspeech_m811.cache import plan_inference,CacheConfig
+    original=pd.DataFrame({'uid':['a','b','c'],
+                           'task':['blending','sentence_repetition','sentence_repetition']})
+    frames=pd.DataFrame({'uid':['a','b','c'],'word_transcript':['', 'hello','']})
+    plan=plan_inference(original,frames,{'a':'x.npz','b':'x.npz','c':'x.npz'})
+    assert plan['phonetic_cached']==3 and plan['phonetic_missing']==0
+    assert plan['word_cached']==1 and plan['word_missing']==1
+    assert CacheConfig().run_missing_word_asr is False
+    assert (plan['phonetic_missing']>0 and CacheConfig().reextract_missing) is False
+
+
+def test_inference_plan_with_partial_cache_and_full_event_cache():
+    from wildspeech_m811.cache import plan_inference
+    original=pd.DataFrame({'uid':['a','b','c'],
+                           'task':['blending','sentence_repetition','sentence_repetition']})
+    f=pd.DataFrame({'uid':['a','b'],'word_transcript':[None,'hello']})
+    plan=plan_inference(original,f,{'a':'x.npz'},complete_event_cache=True)
+    assert plan['phonetic_missing']==2 and plan['word_missing']==1
+    assert plan['complete_event_cache'] is True
+    with pytest.raises(ValueError):
+        plan_inference(original,f.assign(uid=['a','a']),{'a':'x.npz'})
