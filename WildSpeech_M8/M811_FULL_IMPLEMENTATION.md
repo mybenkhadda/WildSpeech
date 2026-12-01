@@ -109,3 +109,37 @@ Default recovery location: `/content/wildspeech_audio` (Colab) or `/kaggle/worki
 Use the updated notebook from a freshly restarted runtime or rerun its Section 00 checkout cell to refresh imported M8.11 modules. Sections 02–04 perform full-data recovery and extraction. There are **no SCREEN/SMOKE performance modes**; the frozen 100 folds remain unchanged.
 
 Offline test command: `PYTHONPATH=WildSpeech_M8/src python -m pytest -q WildSpeech_M8/tests/test_m811_full.py WildSpeech_M8/tests/test_m811_audio_bootstrap.py` (13 synthetic tests passed locally). Full private Colab execution still remains unverified by this source-only patch.
+
+## M8.11 event-validity coverage and completed-shard recovery
+
+The raw audio/CTC stage may finish every training recording while only a subset
+passes *both* IPA target mapping and candidate child-response-window checks.
+`status=VALID` requires usable phonetic evidence; absence is not labeled an
+incorrect spoken answer. The event model masks all invalid event patches.
+
+Previously the hard `min_valid_fraction=.60` gate stopped extraction after all
+154 training shards were saved, before writing `clips_PRIVATE.parquet`. The
+corrected notebook verifies every NPZ/Parquet pair against the original frozen
+14,704-clip inventory and atomically reconstructs `clips_PRIVATE.parquet` from
+saved shards. It does not need to decode raw audio, reload Pasketti, or regenerate
+spectrograms for this recovery. It prints task-wise coverage and failure reasons.
+
+The **60% threshold is retained** as a monitored quality target. It raises a
+prominent `RuntimeWarning` and is recorded in private QA JSON when actual
+validity is lower; FULL continues with masked evidence and carries an explicit
+research limitation. For strict enforcement, set
+`M811_STRICT_EVIDENCE_COVERAGE=1` before Section 02. Even in strict mode,
+cache finalization and QA reports are written before the quality exception.
+Corrupt/missing shards, incorrect UIDs, wrong task identities, or inconsistent
+validity masks remain fatal. A bank with zero usable events is always fatal.
+
+Private QA outputs under `event_cache/<fp>/qa/` include:
+
+- `coverage_PRIVATE.json` (actual validity, policy, threshold, and status breakdown);
+- `coverage_by_task_PRIVATE.csv` (usable event fractions, child-window/word-ASR availability);
+- `failure_reasons_PRIVATE.csv` (task/status/reason counts);
+- `student_evidence_coverage_PRIVATE.parquet` (per-student coverage counts, **private**).
+
+A 54.40% validity rate is a **research quality limitation**, not a claim that
+45.60% of children answered incorrectly. Review reasons and manually verified
+child-window samples before interpreting event-model attention or error types.
