@@ -77,7 +77,11 @@ def collate_bags(batch):
         for t,rows in enumerate(groups):
             for j,(x,m,k,conf,a,y) in enumerate(rows):
                 p[i,t,j]=x;em[i,t,j]=m;kind[i,t,j]=k
-                confidence[i,t,j]=conf;cm[i,t,j]=True;aux[i,t,j]=a;item[i,t,j]=y
+                confidence[i,t,j]=conf
+                # Invalid/uncertain recordings retain QA metadata in the private
+                # cache, but never contribute learned acoustic event embeddings.
+                cm[i,t,j]=bool(np.asarray(m).any())
+                aux[i,t,j]=a;item[i,t,j]=y
     return {'ids':ids,'patch':torch.from_numpy(p),'event_mask':torch.from_numpy(em),
             'kind':torch.from_numpy(kind),'confidence':torch.from_numpy(confidence),
             'clip_mask':torch.from_numpy(cm),'clip_aux':torch.from_numpy(aux),
