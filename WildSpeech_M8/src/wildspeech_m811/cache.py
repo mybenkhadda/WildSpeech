@@ -17,7 +17,7 @@ class CacheConfig:
     shard_size:int=96
     atlas_examples:int=24
     reextract_missing:bool=True
-    run_missing_word_asr:bool=True
+    run_missing_word_asr:bool=False
     license_review_acknowledged:bool=False
     min_valid_fraction:float=1.0
     seed:int=42
@@ -41,6 +41,34 @@ def index_existing_phonetic_shards(root):
             if uid in found:raise RuntimeError('Duplicate M8.7 UID across shards: '+uid)
             if str(z.status)=='VALID':found[uid]=npz
     return found
+
+
+def plan_inference(official_train, cached_features, shard_map, *, complete_event_cache=False):
+    """Count actual uncached TRAIN observations without invoking a model.
+
+    Keeping inference decisions separate from model permissions prevents a
+    cached-only FULL run from accidentally requiring ASR licenses or loading
+    large neural checkpoints. No outcome labels enter this preflight.
+    """
+    tr=official_train.copy()
+    if 'uid' not in tr or 'task' not in tr or tr.uid.astype(str).duplicated().any():
+        raise ValueError('Expected unique original TRAIN UID and task columns')
+    uid=set(tr.uid.astype(str))
+    phone_cached=uid & set(map(str,shard_map))
+    sentence=set(tr.loc[tr.task.astype(str).eq('sentence_repetition'),'uid'].astype(str))
+    word_cached=set()
+    if 'uid' in cached_features and 'word_transcript' in cached_features:
+        f=cached_features[['uid','word_transcript']].copy()
+        if f.uid.astype(str).duplicated().any():
+            raise ValueError('Duplicated cached transcript UID')
+        valid=f.word_transcript.notna() & f.word_transcript.astype(str).str.strip().ne('')
+        word_cached=set(f.loc[valid,'uid'].astype(str)) & sentence
+    result={'train_clips':len(uid),'phonetic_cached':len(phone_cached),
+            'phonetic_missing':len(uid-phone_cached),
+            'sentence_clips':len(sentence),'word_cached':len(word_cached),
+            'word_missing':len(sentence-word_cached),
+            'complete_event_cache':bool(complete_event_cache)}
+    return result
 
 
 def tokenize_target_registry(data, phone_repo, revision):
@@ -103,8 +131,6 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
     from wildspeech_m87.phonetic_asr import PhoneticASR
     from wildspeech_m87.word_asr import WordASR
     if config.max_events<1 or config.shard_size<1:raise ValueError('Bad cache config')
-    if (config.reextract_missing or config.run_missing_word_asr) and not config.license_review_acknowledged:
-        raise PermissionError('Set license_review_acknowledged=True after reviewing exact model licenses/rules.')
     if not phone_revision or len(phone_revision)<40:raise ValueError('Provide pinned 40-character M8.7 phonetic revision')
     base=Path(output_dir);base.mkdir(parents=True,exist_ok=True)
     original=prepare_verified_train_inventory(data,phonetic_features)
@@ -113,6 +139,11 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
     original=original.sort_values('uid').reset_index(drop=True)
     source=make_audio_source(train_tar,train_audio_dir,base/'tar_index.parquet' if train_tar else None)
     shard_map=index_existing_phonetic_shards(m87_root)
+    plan=plan_inference(original,phonetic_features,shard_map)
+    if config.reextract_missing and plan['phonetic_missing'] and not config.license_review_acknowledged:
+        raise PermissionError('New phonetic inference is required; review the exact Pasketti model license and competition rules before setting license_review_acknowledged=True. Or disable reextract_missing.')
+    if config.run_missing_word_asr and plan['word_missing'] and not config.license_review_acknowledged:
+        raise PermissionError('New word ASR is requested; review the exact Pasketti/Qwen license and competition rules before setting license_review_acknowledged=True. Or disable run_missing_word_asr and reuse available transcripts.')
     m87_manifest=Path(m87_root)/'manifests'/'extraction.json'
     if m87_manifest.is_file():
         pinned=json.loads(m87_manifest.read_text()).get('resolved_phonetic_revision','')
@@ -137,8 +168,8 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
     phone=None;word=None;vad=None;word_cache={}
     if 'word_transcript' in f:
         word_cache={str(i):str(v) for i,v in f.word_transcript.dropna().items() if str(v).strip()}
-    if config.run_missing_word_asr and not word_revision:
-        raise ValueError('Word model revision required when missing-word-ASR is enabled')
+    if config.run_missing_word_asr and plan['word_missing'] and not word_revision:
+        raise ValueError('Word model revision required when new word ASR is needed')
     qa_examples=0
     for start in range(0,len(original),config.shard_size):
         chunk=original.iloc[start:start+config.shard_size]
@@ -169,6 +200,8 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
                 if existing is not None and str(existing.get('phonetic_revision',phone_revision))!=phone_revision:
                     raise RuntimeError('M87 pinned phonetic revision mismatch for '+uid)
             elif config.reextract_missing:
+                if not config.license_review_acknowledged:
+                    raise PermissionError('New phonetic inference requires prior license/rules review.')
                 if phone is None:phone=PhoneticASR(repo=PHONE_REPO,revision=phone_revision)
                 logp=phone.infer_one(wave).logprobs
             else:
@@ -245,6 +278,8 @@ def build_event_cache(data,phonetic_features,m87_root,output_dir,
                     title=f'{str(row.task)} | {uid[:15]} | UNVERIFIED CHILD WINDOW')
             qa_examples+=1
         if pending_words:
+            if not config.license_review_acknowledged:
+                raise PermissionError('New word ASR requires prior license/rules review.')
             if word is None:word=WordASR(repo=WORD_REPO,revision=word_revision,batch_size=4)
             for off in range(0,len(pending_words),4):
                 batch=pending_words[off:off+4]
