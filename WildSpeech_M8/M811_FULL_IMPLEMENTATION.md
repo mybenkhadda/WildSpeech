@@ -79,3 +79,21 @@ PYTHONPATH=WildSpeech_M8/src python -m pytest -q WildSpeech_M8/tests/test_m811_f
 ```
 
 7 local tests passed, including event edits/timestamps, mel patch shape, task-attention masks, FULL fold contract, paired OOF aggregation, and a synthetic end-to-end training fold. These are **synthetic correctness tests**, not a model performance screen.
+
+## M8.11 raw-audio recovery fix (December 1, 2026)
+
+When the console says **`Reusable TRAIN phonetic posterior clips: 14704 / 14704`** and **`TRAIN clips requiring original-audio inference: 0`**, this confirms only the phonetic/CTC inference is complete. It does **not** mean the original audio is unnecessary: M8.11 computes numerical waveform-derived **log-mel spectrograms**. CTC posterior tensors cannot reproduce the original waveform or true spectrogram.
+
+The repaired Section 02 automatically resolves the prerequisite, without repeating the 14,704 phone-inference calls:
+
+1. If a **complete M8.11 event-patch cache** already exists under `WildSpeech_M811/EVENT_AWARE_FULL/event_cache/<fingerprint>/`, reuse its validated private Parquet + NPZ files and **skip original WAV loading entirely**. Set `M811_EVENT_CACHE_ROOT` to choose between multiple caches.
+2. If there is no saved event cache, inspect exact original TAR/audio directories in workspace, Colab runtime, Kaggle datasets and the official CSV root. Verify original CSV audio filenames and decode a set of representative clips. No arbitrary source rekeying or mixing audio releases.
+3. If none are available and `M811_AUTO_FETCH_AUDIO=1` (default), query **Zenodo raw record 24635291** and stream **only `train_audio.tar`** into local runtime disk. If the record contains one ZIP holding `train_audio.tar`, extract **only** that TAR. The existing `wildspeech_m87.zenodo_raw` streaming downloader checks archive hashes/size when supplied by Zenodo and supports interrupted-download resume. The complete TAR's clip-member identity is checked against the official original CSVs before proceeding.
+4. If the record requires access, set `M811_ZENODO_TOKEN` in a private environment. It is never printed or committed. For another raw record, set `M811_ZENODO_RECORD_ID`. For multiple ZIPs in the record, set the exact `M811_ZENODO_FILE_KEY`.
+5. If network access is unavailable, mount the original TAR and set `M811_TRAIN_TAR`, or mount the original extracted audio and set `M811_TRAIN_AUDIO_DIR`. Set `M811_AUTO_FETCH_AUDIO=0` to prohibit downloads. The failure message will tell you what is missing; the notebook never fabricates acoustic features from posterior probabilities.
+
+Default recovery location: `/content/wildspeech_audio` (Colab) or `/kaggle/working/wildspeech_audio` (Kaggle). This folder needs approximately 1.5 GB or more of free space for a direct audio TAR, and additional room when unpacking an enclosing ZIP. To persist the original TAR on private Drive, explicitly set `M811_AUDIO_RECOVERY_DIR`; avoid committing this data to the repository. The event-patch cache remains resumable on Drive.
+
+Use the updated notebook from a freshly restarted runtime or rerun its Section 00 checkout cell to refresh imported M8.11 modules. Sections 02–04 perform full-data recovery and extraction. There are **no SCREEN/SMOKE performance modes**; the frozen 100 folds remain unchanged.
+
+Offline test command: `PYTHONPATH=WildSpeech_M8/src python -m pytest -q WildSpeech_M8/tests/test_m811_full.py WildSpeech_M8/tests/test_m811_audio_bootstrap.py` (13 synthetic tests passed locally). Full private Colab execution still remains unverified by this source-only patch.
