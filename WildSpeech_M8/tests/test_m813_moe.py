@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 
 from wildspeech_m813.features import build_views, response_profile
 from wildspeech_m813.model import CrossFittedMoE, SoftmaxGate, inner_splits
-from wildspeech_m813.pipeline import assess
+from wildspeech_m813.pipeline import _validate_checkpoint, assess
 
 
 def test_gate_is_convex_and_reacts_to_reliability():
@@ -125,3 +125,33 @@ def test_full_assessment_uses_pooled_repeat_coverage_and_corrected_comparison():
     assert len(report["repeats"]) == 40
     assert set(report["comparisons"].model) == {"guarded_moe"}
     assert report["comparisons"].n_folds.eq(50).all()
+
+
+def test_checkpoint_requires_finite_convex_gate_evidence():
+    class Fold:
+        scheme = "student"
+        repeat = 0
+        fold = 0
+
+    ids = np.array(["a", "b"])
+    labels = np.array([90.0, 110.0])
+    rows = pd.DataFrame({
+        "scheme": ["student", "student"], "repeat": [0, 0], "fold": [0, 0],
+        "pos": [0, 1], "subject_id": ids, "y_true": labels,
+        "pred_guarded_moe": [92.0, 108.0],
+        "gate_weight_a": [0.7, 0.2], "gate_weight_b": [0.3, 0.8],
+        "expert_variance_a": [2.0, 3.0], "expert_variance_b": [4.0, 5.0],
+        "soft_moe_std": [2.1, 2.4], "gate_entropy": [0.61, 0.50],
+    })
+    evidence = ("gate_weight_a", "gate_weight_b", "expert_variance_a",
+                "expert_variance_b", "soft_moe_std", "gate_entropy")
+    _validate_checkpoint(rows, Fold(), ids, labels, [0, 1],
+                         ("pred_guarded_moe",), evidence)
+    rows.loc[0, "gate_weight_a"] = 0.9
+    try:
+        _validate_checkpoint(rows, Fold(), ids, labels, [0, 1],
+                             ("pred_guarded_moe",), evidence)
+    except RuntimeError as error:
+        assert "convex" in str(error)
+    else:
+        raise AssertionError("Invalid gate weights were accepted")

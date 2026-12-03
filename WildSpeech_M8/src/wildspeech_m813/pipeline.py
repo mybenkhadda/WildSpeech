@@ -87,10 +87,11 @@ def run_signature(ids, labels, folds, frame, cache_root, config):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(), payload
 
 
-def _validate_checkpoint(rows, fold, ids, labels, valid_positions, prediction_columns):
+def _validate_checkpoint(rows, fold, ids, labels, valid_positions,
+                         prediction_columns, evidence_columns=()):
     expected = np.asarray(valid_positions, dtype=int)
     required = {"scheme", "repeat", "fold", "pos", "subject_id", "y_true",
-                *prediction_columns}
+                *prediction_columns, *evidence_columns}
     if required - set(rows.columns):
         raise RuntimeError("Incomplete M8.13 fold checkpoint")
     if rows.pos.to_numpy(int).tolist() != expected.tolist():
@@ -104,6 +105,16 @@ def _validate_checkpoint(rows, fold, ids, labels, valid_positions, prediction_co
         raise RuntimeError("Checkpoint fold identity changed")
     if not np.isfinite(rows[list(prediction_columns)].to_numpy(float)).all():
         raise RuntimeError("Checkpoint contains invalid predictions")
+    if evidence_columns and not np.isfinite(
+            rows[list(evidence_columns)].to_numpy(float)).all():
+        raise RuntimeError("Checkpoint contains invalid gate evidence")
+    weight_columns = [column for column in evidence_columns
+                      if column.startswith("gate_weight_")]
+    if weight_columns:
+        weights = rows[weight_columns].to_numpy(float)
+        if (weights < 0).any() or (weights > 1).any() or not np.allclose(
+                weights.sum(axis=1), 1.0, atol=1e-6):
+            raise RuntimeError("Checkpoint gate weights are not convex")
 
 
 def assess(oof, n_students):
@@ -211,6 +222,11 @@ def evaluate(data, folds, clips, cache_root, output, resume=True,
         [f"pred_expert_{name}" for name in config["views"]]
         + ["pred_equal", "pred_soft_moe", "pred_guarded_moe"]
     )
+    evidence_columns = tuple(
+        [f"gate_weight_{name}" for name in config["views"]]
+        + [f"expert_variance_{name}" for name in config["views"]]
+        + ["soft_moe_std", "gate_entropy"]
+    )
     all_rows, diagnostics = [], []
     all_acoustic = acoustic_profile(frame, clip_features, ids)
     for number, fold in enumerate(folds.itertuples(), 1):
@@ -220,7 +236,8 @@ def evaluate(data, folds, clips, cache_root, output, resume=True,
         diagnostic_path = checkpoint.with_suffix(".json")
         if resume and checkpoint.is_file() and diagnostic_path.is_file():
             rows = pd.read_csv(checkpoint, dtype={"subject_id": str})
-            _validate_checkpoint(rows, fold, ids, labels, valid_pos, prediction_columns)
+            _validate_checkpoint(rows, fold, ids, labels, valid_pos,
+                                 prediction_columns, evidence_columns)
             all_rows.append(rows)
             diagnostics.append(json.loads(diagnostic_path.read_text()))
             print(f"[M8.13] {number}/{len(folds)} resumed", flush=True)
@@ -262,13 +279,24 @@ def evaluate(data, folds, clips, cache_root, output, resume=True,
                                    reliability_train, reliability_valid,
                                    groups=school_groups)
         values = {f"pred_{name}": prediction for name, prediction in result.predictions.items()}
+        for expert_number, name in enumerate(config["views"]):
+            values[f"gate_weight_{name}"] = result.gate_weights[:, expert_number]
+            values[f"expert_variance_{name}"] = result.expert_variances[:, expert_number]
+        soft_prediction = np.asarray(result.predictions["soft_moe"], dtype=float)
+        mixture_variance = np.sum(result.gate_weights * (
+            result.expert_variances
+            + np.square(result.expert_means - soft_prediction[:, None])), axis=1)
+        values["soft_moe_std"] = np.sqrt(np.maximum(mixture_variance, 1e-8))
+        values["gate_entropy"] = -np.sum(
+            result.gate_weights * np.log(np.clip(result.gate_weights, 1e-12, 1.0)), axis=1)
         rows = pd.DataFrame({
             "scheme": fold.scheme, "repeat": int(fold.repeat), "fold": int(fold.fold),
             "pos": valid_pos, "subject_id": valid_ids, "y_true": labels[valid_pos], **values,
         })
         rows = rows[["scheme", "repeat", "fold", "pos", "subject_id", "y_true",
-                     *prediction_columns]]
-        _validate_checkpoint(rows, fold, ids, labels, valid_pos, prediction_columns)
+                     *prediction_columns, *evidence_columns]]
+        _validate_checkpoint(rows, fold, ids, labels, valid_pos,
+                             prediction_columns, evidence_columns)
         fold_diagnostic = {
             "scheme": fold.scheme, "repeat": int(fold.repeat), "fold": int(fold.fold),
             **result.diagnostics,
