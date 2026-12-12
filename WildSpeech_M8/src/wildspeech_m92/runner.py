@@ -55,6 +55,18 @@ def run(data,folds,paths,contract,predict,device='cuda:0',repeats=1,extra=None):
     if o.duplicated(['scheme','repeat','subject_id']).any() or len(o)!=len(ids)*2*repeats:raise ValueError('Incomplete OOF')
     stage=R/f'REPEATS_{repeats:02d}';stage.mkdir(exist_ok=True)
     save(o,stage/'oof_PRIVATE.parquet');atomic_json(stage/'item_keys_PRIVATE.json',keylogs)
+    # Subgroup metrics are diagnostic; no subgroup outcome is used to choose a fold model.
+    g=o.assign(instrument=o.subject_id.map(data.train_students.instrument))
+    assert g.instrument.notna().all()
+    models=[k for k in o if k not in ['scheme','repeat','fold','subject_id','pos','y_true','signature']]
+    subgroup=[]
+    for (scheme,repeat,instrument),b in g.groupby(['scheme','repeat','instrument']):
+        if len(b)<2 or b.y_true.nunique()<2:continue
+        for k in models:
+            subgroup.append(dict(scheme=scheme,repeat=repeat,instrument=instrument,model=k,n=len(b),r2=r2_score(b.y_true,b[k]),mae=mean_absolute_error(b.y_true,b[k]),delta_vs_base=r2_score(b.y_true,b[k])-r2_score(b.y_true,b.M90_safe_catboost)))
+    subgroup=pd.DataFrame(subgroup)
+    save(subgroup,stage/'instrument_repeat_metrics_PRIVATE.parquet')
+    save(subgroup.groupby(['scheme','instrument','model'],as_index=False).agg(r2=('r2','mean'),mae=('mae','mean'),delta_vs_base=('delta_vs_base','mean')),stage/'instrument_summary_PRIVATE.parquet')
     return o,stage,sig
 
 def compare(o,folds,stage,report_path,signature,refs=None):
