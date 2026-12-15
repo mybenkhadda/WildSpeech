@@ -55,3 +55,12 @@ def test_single_factor_recovery():
     assert info['rho_cond']>.8 and info['delta_linear']>.4 and info['n_cond']==n
 def test_slope_small_sample():
     assert np.isnan(slope(pd.DataFrame({'a':[1.,2.],'b':[1.,2.]}),'a','b'))
+
+def test_transcript_positional_and_undefined_subgroups():
+    from wildspeech_m93.inputs import transcript_evidence
+    a=transcript_evidence('the little boy ran home','the little boy home')
+    assert 0<a['word_lcs_ratio']<1 and a['word_early_recall']==1
+    assert a['word_deletion_rate']>0
+    b=transcript_evidence('cat','cat')
+    assert np.isnan(b['word_function_coverage']) and np.isnan(b['word_endings_coverage'])
+    assert transcript_evidence('cat','')=={}
