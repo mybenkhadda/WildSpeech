@@ -100,6 +100,15 @@ def analyze(X,registry,meta,clips,y,anchor,folds,B=299):
     Repeated CV used as discovery, primary uncertainty uses school repetition 0.
     """
     Z=design(meta,clips).to_numpy(float);Y=np.asarray(y,float)
+    # A second nuisance contract controls theta and instrument only. This
+    # distinguishes exposure/duration contributions from features redundant
+    # with the stronger full screening baseline.
+    tz=meta[THETAS].copy()
+    for k in THETAS:tz[k+'_sq']=tz[k]**2
+    tz['instrument_wj4']=meta.instrument.eq('wj4').astype(float)
+    T=tz.to_numpy(float)
+    residual=anchor.school_residual.to_numpy(float)
+    lo,hi=np.quantile(residual,[.2,.8])
     school=meta.school_id.fillna('UNKNOWN').astype(str).to_numpy()
     ins=meta.instrument.astype(str).to_numpy();theta=meta[THETAS].mean(axis=1).to_numpy(float)
     rows=[];group_rows=[];res_x={};res_y={}
@@ -108,6 +117,13 @@ def analyze(X,registry,meta,clips,y,anchor,folds,B=299):
         for j,k in enumerate(tqdm(X.columns,desc='Explanatory factors')):
             v=X[k].to_numpy(float);ok=np.isfinite(v)
             info=dict(factor=k,n=int(ok.sum()),pearson_y=pearson(v,Y),spearman_y=rho(v,Y),rho_m90_student=rho(v,anchor.student_residual),rho_m90_school=rho(v,anchor.school_residual))
+            _,_,theta_info=single_factor(v,Y,T,folds,'school',0)
+            info['school_theta_only_rho']=theta_info['rho_cond']
+            info['school_theta_only_delta_nonlinear']=theta_info['delta_nonlinear']
+            low=ok&(residual<=lo);high=ok&(residual>=hi)
+            sd=np.nanstd(v) if ok.any() else np.nan
+            info['residual_tail_effect']=float((v[high].mean()-v[low].mean())/sd) if low.sum()>=15 and high.sum()>=15 and sd>1e-8 else np.nan
+            info['tail_n_low']=int(low.sum());info['tail_n_high']=int(high.sum())
             for scheme in ('student','school'):
                 a,b,m=single_factor(v,Y,Z,folds,scheme,0)
                 info.update({scheme+'_'+n:t for n,t in m.items()})
