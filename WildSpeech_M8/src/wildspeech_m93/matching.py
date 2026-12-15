@@ -1,6 +1,8 @@
 """Outcome-blind matched students, item-level and error-severity intelligence."""
 import numpy as np,pandas as pd
 from scipy.stats import spearmanr
+from threadpoolctl import threadpool_limits
+from tqdm.auto import tqdm
 from wildspeech_m84.reference import THETAS
 from wildspeech_m84.data import TASKS
 from .statistics import rho,bh
@@ -35,32 +37,49 @@ def match_students(meta,c,within_school=True,max_distance=1.0,min_jaccard=.25):
         rows.append(dict(a=ids[i],b=ids[j],theta_distance=d,item_jaccard=-nj,cost=cost,instrument=instrument[i],school_a=school[i],school_b=school[j],within_school=within_school))
     return pd.DataFrame(rows,columns=['a','b','theta_distance','item_jaccard','cost','instrument','school_a','school_b','within_school'])
 
-def pair_evidence(pairs,X,y,anchor,B=499):
+def pair_evidence(pairs,X,y,anchor,B=499,progress=False,label='Matched factors'):
     """Do not select pairs using outcomes for statistical comparisons.
     Outcome gaps are attached only after match construction.
     Cluster-level sign flips are approximate and exploratory.
+
+    The implementation is vectorized over permutations, but intentionally keeps
+    the original statistic and deterministic per-factor seeds.  Keeping this in
+    the tested module (rather than an edited notebook cell) makes the artifact
+    contract describe the code that produced the results.
     """
     p=pairs.copy();p['gap']=p.a.map(y)-p.b.map(y)
     p['residual_gap']=p.a.map(anchor.school_residual)-p.b.map(anchor.school_residual)
     # Illustrative large-gap pairs separately, never the inference sample.
     examples=p.assign(abs_gap=p.gap.abs()).sort_values('abs_gap',ascending=False).head(30)
+    A=X.reindex(p.a.to_numpy()).to_numpy(dtype=float)
+    Z=X.reindex(p.b.to_numpy()).to_numpy(dtype=float)
+    D=A-Z
+    gaps=p.gap.to_numpy(float);residual_gaps=p.residual_gap.to_numpy(float)
+    scales=X.std(axis=0).to_numpy(float)
+    clusters=p.school_a.to_numpy() if len(p) and p.within_school.all() else np.arange(len(p))
     rows=[]
-    for j,k in enumerate(X):
-        a=p.a.map(X[k]);b=p.b.map(X[k]);d=(a-b).to_numpy(float)
-        g=p.residual_gap.to_numpy(float);ok=np.isfinite(d)&np.isfinite(g)
-        if ok.sum()<15:
-            rows.append(dict(factor=k,n_pairs=int(ok.sum()),pair_rho=np.nan,pair_raw_rho=np.nan,pair_effect=np.nan,pair_p=np.nan));continue
-        dd=d[ok];gg=g[ok];raw=p.gap.to_numpy(float)[ok]
-        s=float(X[k].std());effect=np.mean(dd*np.sign(gg))/s if s>1e-8 else np.nan
-        # For same-school pairs, flip at school level to retain school dependence.
-        clusters=p.school_a.to_numpy()[ok] if p.within_school.all() else np.arange(ok.sum())
-        groups=[np.flatnonzero(clusters==v) for v in np.unique(clusters)]
-        rng=np.random.default_rng(93+j);obs=abs(np.mean(dd*gg));hits=0
-        for _ in range(B):
-            signs=np.ones(len(gg))
-            for ix in groups:signs[ix]=rng.choice([-1,1])
-            hits+=abs(np.mean(dd*gg*signs))>=obs-1e-12
-        rows.append(dict(factor=k,n_pairs=int(ok.sum()),pair_rho=rho(dd,gg,15),pair_raw_rho=rho(dd,raw,15),pair_effect=effect,pair_p=(1+hits)/(B+1) if len(groups)>=5 else np.nan))
+    iterator=tqdm(X.columns,desc=label,total=X.shape[1],dynamic_ncols=True,disable=not progress)
+    with threadpool_limits(limits=1):
+        for j,k in enumerate(iterator):
+            d=D[:,j];ok=np.isfinite(d)&np.isfinite(residual_gaps);n=int(ok.sum())
+            result=dict(factor=k,n_pairs=n,pair_rho=np.nan,pair_raw_rho=np.nan,pair_effect=np.nan,pair_p=np.nan)
+            if n<15:
+                rows.append(result);continue
+            dd=d[ok];gg=residual_gaps[ok];raw=gaps[ok]
+            result['pair_rho']=rho(dd,gg,15);result['pair_raw_rho']=rho(dd,raw,15)
+            scale=scales[j]
+            if np.isfinite(scale) and scale>1e-8:result['pair_effect']=float(np.mean(dd*np.sign(gg))/scale)
+            # For same-school pairs, flip at school level to retain dependence.
+            _,group_index=np.unique(clusters[ok],return_inverse=True)
+            n_groups=int(group_index.max())+1
+            if n_groups>=5:
+                contributions=np.bincount(group_index,weights=dd*gg,minlength=n_groups)
+                observed=abs(contributions.sum());rng=np.random.default_rng(93+j)
+                signs=rng.integers(0,2,size=(B,n_groups),dtype=np.int8)*2-1
+                permuted=np.abs(signs@contributions)
+                hits=np.count_nonzero(permuted>=observed-1e-12*n)
+                result['pair_p']=(1+hits)/(B+1)
+            rows.append(result)
     result=pd.DataFrame(rows);result['pair_q_bh']=bh(result.pair_p)
     return p,examples,result
 
@@ -68,7 +87,7 @@ def residualize(a,Z):
     Z=np.column_stack([np.ones(len(a)),Z])
     return a-Z@np.linalg.lstsq(Z,a,rcond=None)[0]
 
-def item_atlas(c,anchor,blocks,min_n=25):
+def item_atlas(c,anchor,blocks,min_n=50):
     """One row per student/item, not one independent outcome per clip.
     Observed correctness is only a research target/stratum, never test feature.
     """
@@ -101,7 +120,8 @@ def item_atlas(c,anchor,blocks,min_n=25):
                 ctr=v[[theta]].to_numpy(float)
                 if feature!='duration_sec':ctr=np.column_stack([ctr,np.log1p(v.duration_sec.clip(lower=0))])
                 a=residualize(v[feature].to_numpy(float),ctr);d=residualize(v[target].to_numpy(float),ctr)
-                relations.append(dict(key=key,instrument=b.instrument.iloc[0],task=task,feature=feature,target=target,n=len(v),raw_rho=rho(v[feature],v[target],min_n),conditional_rho=rho(a,d,min_n)))
+                raw=spearmanr(v[feature],v[target]);conditional=spearmanr(a,d)
+                relations.append(dict(key=key,instrument=b.instrument.iloc[0],task=task,feature=feature,target=target,n=len(v),raw_rho=float(raw.statistic),conditional_rho=float(conditional.statistic),conditional_p=float(conditional.pvalue)))
             if feature in ('item_score','duration_sec'):continue
             for score in (0,1):
                 # Exact observed score strata, not inferred clinical labels.
@@ -109,11 +129,16 @@ def item_atlas(c,anchor,blocks,min_n=25):
                 if len(v)<min_n:continue
                 ctr=v[[theta]].to_numpy(float)
                 a=residualize(v[feature].to_numpy(float),ctr);d=residualize(v.residual.to_numpy(float),ctr)
-                strata.append(dict(key=key,task=task,feature=feature,observed_score=score,n=len(v),conditional_rho=rho(a,d,min_n)))
+                conditional=spearmanr(a,d)
+                strata.append(dict(key=key,task=task,feature=feature,observed_score=score,n=len(v),conditional_rho=float(conditional.statistic),conditional_p=float(conditional.pvalue)))
     # Unexpected correctness atlas: difficulty and score consistency on training students only.
     difficulty=z.groupby(['subject_id','task']).agg(n=('item_score','count'),mean_correctness=('item_score','mean'),expected=('loo_item_success','mean'),unexpected=('unexpected_correctness','mean')).reset_index()
-    rel=pd.DataFrame(relations,columns=['key','instrument','task','feature','target','n','raw_rho','conditional_rho'])
-    cond=pd.DataFrame(strata,columns=['key','task','feature','observed_score','n','conditional_rho'])
+    rel=pd.DataFrame(relations,columns=['key','instrument','task','feature','target','n','raw_rho','conditional_rho','conditional_p'])
+    cond=pd.DataFrame(strata,columns=['key','task','feature','observed_score','n','conditional_rho','conditional_p'])
+    if len(rel):rel['conditional_q_bh']=rel.groupby(['task','target']).conditional_p.transform(lambda s:bh(s.to_numpy()))
+    else:rel['conditional_q_bh']=pd.Series(dtype=float)
+    if len(cond):cond['conditional_q_bh']=cond.groupby(['task','observed_score']).conditional_p.transform(lambda s:bh(s.to_numpy()))
+    else:cond['conditional_q_bh']=pd.Series(dtype=float)
     return pd.DataFrame(item),rel,cond,difficulty
 
 def student_item_pair_details(pairs,c,anchor,blocks,limit=20):

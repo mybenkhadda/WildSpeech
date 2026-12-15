@@ -1,5 +1,6 @@
 """Immutable official data/fold contracts, private cache adapters and OOF anchors."""
 from pathlib import Path
+import importlib.metadata as metadata
 import os,json,subprocess,shutil
 import numpy as np,pandas as pd
 from tqdm.auto import tqdm
@@ -86,13 +87,22 @@ def setup(repo,workspace=None):
     historical=(phase/'manifests/data_manifest.json').is_file()
     if historical:compare_source_bytes(data,phase)
     sha=subprocess.check_output(['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip()
-    contract=dict(source_hashes=hashes,fold_hash=h,historical_bytes_verified=historical,m90_bytes_verified=True,git_sha=sha)
+    project=Path(repo)/'WildSpeech_M8'
+    code_files=sorted((project/'src/wildspeech_m93').glob('*.py'))+[
+        project/'tests/test_m93.py',
+        project/'notebooks/WILDSPEECH_M93_OUTCOME_FACTOR_DISCOVERY_MASTER.ipynb',
+        project/'notebooks/WILDSPEECH_M93_RESULTS_REVIEW.ipynb',
+        project/'M93_README.md']
+    code_hashes={str(p.relative_to(project)):digest_bytes(p) for p in code_files if p.is_file()}
+    packages=['numpy','pandas','scipy','scikit-learn','pyarrow','catboost','matplotlib','seaborn','threadpoolctl']
+    versions={k:metadata.version(k) for k in packages}
+    contract=dict(source_hashes=hashes,fold_hash=h,historical_bytes_verified=historical,m90_bytes_verified=True,git_sha=sha,code_hashes=code_hashes,package_versions=versions)
     # Isolate this milestone; never update prior contracts/checkpoints.
     paths={k:w/k/MILESTONE/'CPU_DISCOVERY' for k in ('10_EXPERIMENTS','20_RESULTS','30_REPORTS')}
     for p in paths.values():p.mkdir(parents=True,exist_ok=True)
     atomic_json(paths['10_EXPERIMENTS']/'contract_PRIVATE.json',contract)
     mirror=w/'10_EXPERIMENTS'/MILESTONE/'code';mirror.mkdir(parents=True,exist_ok=True)
-    repo=Path(repo)/'WildSpeech_M8'
+    repo=project
     for rel in ['src/wildspeech_m93','tests/test_m93.py','notebooks/WILDSPEECH_M93_OUTCOME_FACTOR_DISCOVERY_MASTER.ipynb','notebooks/WILDSPEECH_M93_RESULTS_REVIEW.ipynb','M93_README.md']:
         src=repo/rel;dst=mirror/rel
         if src.is_dir():shutil.copytree(src,dst,dirs_exist_ok=True,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))

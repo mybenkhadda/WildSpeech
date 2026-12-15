@@ -133,8 +133,13 @@ def phenotype(X,registry,meta,anchor,atlas):
         labels[k]=m.labels_
     diag=pd.DataFrame(results)
     if diag.empty:return diag,pd.DataFrame()
-    # No outcome-dependent k selection. Prefer stable non-tiny groups.
-    best=int(diag.assign(criterion=diag.silhouette*diag.median_ari.where(diag.min_cluster>=25,0)).sort_values('criterion',ascending=False).k.iloc[0])
+    # No outcome-dependent k selection.  If every solution contains a tiny
+    # cluster, report the diagnostics but do not manufacture a phenotype.
+    valid=diag[(diag.min_cluster>=25)&(diag.median_ari>=.75)].copy()
+    if valid.empty:
+        atlas.table('phenotype_stability_diagnostic',diag)
+        return diag,pd.DataFrame()
+    best=int(valid.assign(criterion=valid.silhouette*valid.median_ari).sort_values('criterion',ascending=False).k.iloc[0])
     profiles=A.join(anchor[['outcome','school_residual','instrument','school_id']]);profiles['cluster']=labels[best]
     atlas.table('phenotype_stability_diagnostic',diag)
     atlas.table('phenotype_profiles_diagnostic',profiles.reset_index())
@@ -144,22 +149,48 @@ def phenotype(X,registry,meta,anchor,atlas):
     plt.figure(figsize=(7,4));sns.boxplot(data=profiles,x='cluster',y='school_residual');atlas.fig('22_profile_residuals','Retrospective outcome residual distributions, not independent validation.')
     return diag,profiles
 
-def synthesize(stats,availability,reliability,pair,registry,paths,issues,contract,confirmation=None):
-    t=stats.merge(availability,on='factor',how='left',validate='one_to_one').merge(reliability,on='factor',how='left',validate='one_to_one').merge(pair,on='factor',how='left',validate='one_to_one')
+def classify_registry(t):
+    """Assign transparent tiers without treating correlated diagnostics as replications."""
+    t=t.copy()
     t['direction_stable']=np.sign(t.student_rho_cond).eq(np.sign(t.school_rho_cond))
     t['pair_agrees']=np.sign(t.pair_rho).eq(np.sign(t.school_rho_cond))
     t['conditional_ci_excludes_zero']=(t.ci_low>0)|(t.ci_high<0)
     t['test_ready']=t.test_available.fillna(False)&t.role.eq('candidate')
+    t['reliability_ok']=(t.paired_students.fillna(0)>=50)&(t.split_half_rho.fillna(-np.inf)>=.20)
+    t['multiplicity_ok']=(t.perm_q_bh.fillna(1)<=.10)&(t.pair_q_bh.fillna(1)<=.10)
     t['evidence_count']=(t.direction_stable.astype(int)+t.pair_agrees.astype(int)+t.conditional_ci_excludes_zero.astype(int)+(t.school_delta_nonlinear>0).astype(int)+(t.school_sign_agreement>=.6).astype(int))
-    t['tier']=np.select([t.role.eq('oracle'),t.role.eq('diagnostic'),t.role.eq('control'),~t.test_ready,t.test_ready&(t.school_n_cond>=60)&(t.test_fraction>=.5)&(t.evidence_count>=4)&(t.school_rho_cond.abs()>=.1)],['ORACLE_ONLY','DIAGNOSTIC_ONLY','CONTROL','UNVERIFIED_TEST','PRIORITY_HYPOTHESIS'],default='EXPLORATORY')
+    lead=t.test_ready&(t.school_n_cond>=100)&(t.test_fraction>=.8)&(t.evidence_count>=4)&(t.school_rho_cond.abs()>=.1)
+    priority=lead&t.reliability_ok&t.multiplicity_ok&(t.school_delta_nonlinear>0)
+    t['statistical_gate']=priority
+    t['promotion_gate']=priority
+    t['tier']=np.select(
+        [t.role.eq('oracle'),t.role.eq('diagnostic'),t.role.eq('control'),~t.test_ready,priority,lead],
+        ['ORACLE_ONLY','DIAGNOSTIC_ONLY','CONTROL','UNVERIFIED_TEST','PRIORITY_HYPOTHESIS','EXPLORATORY_LEAD'],
+        default='EXPLORATORY')
+    return t
+
+def synthesize(stats,availability,reliability,pair,registry,paths,issues,contract,confirmation=None):
+    t=stats.merge(availability,on='factor',how='left',validate='one_to_one').merge(reliability,on='factor',how='left',validate='one_to_one').merge(pair,on='factor',how='left',validate='one_to_one')
+    t=classify_registry(t)
+    # Statistical convergence alone is an exploratory lead.  Final promotion
+    # additionally requires a positive, stable school-disjoint block result.
+    t['predictive_gate']=False
+    if confirmation is not None and len(confirmation):
+        arm={'complexity':'cpu_complexity','exposure':'cpu_exposure','child':'cpu_child','task_phone':'cpu_linguistic','word':'cpu_linguistic'}
+        school=confirmation[confirmation.scheme.eq('school')].set_index('model')
+        passed={name:bool(name in school.index and school.loc[name,'repeats']>=10 and school.loc[name,'matched_delta']>0 and school.loc[name,'win_rate']>=.6) for name in set(arm.values())}
+        t['predictive_gate']=t.family.map(lambda f:passed.get(arm.get(f,''),False))
+    t['promotion_gate']=t.statistical_gate&t.predictive_gate
+    t.loc[t.tier.eq('PRIORITY_HYPOTHESIS')&~t.promotion_gate,'tier']='EXPLORATORY_LEAD'
     t=t.sort_values(['test_ready','evidence_count','school_rho_cond'],ascending=[False,False,False],key=lambda s:s.abs() if s.name=='school_rho_cond' else s)
     R=paths['20_RESULTS'];P=paths['30_REPORTS'];save(t,R/'X_FACTOR_REGISTRY_PRIVATE.parquet')
-    fam=t.groupby(['family','role'],as_index=False).agg(factors=('factor','size'),test_ready=('test_ready','sum'),median_abs_rho=('school_rho_cond',lambda x:x.abs().median()),max_abs_rho=('school_rho_cond',lambda x:x.abs().max()),median_increment=('school_delta_nonlinear','median'))
+    fam=t.groupby(['family','role'],as_index=False).agg(factors=('factor','size'),test_ready=('test_ready','sum'),reliable=('reliability_ok','sum'),promoted=('promotion_gate','sum'),median_abs_rho=('school_rho_cond',lambda x:x.abs().median()),max_abs_rho=('school_rho_cond',lambda x:x.abs().max()),median_increment=('school_delta_nonlinear','median'))
     save(fam,R/'factor_family_summary_PRIVATE.parquet')
     priority=t[t.tier.eq('PRIORITY_HYPOTHESIS')].head(25)
-    columns=['factor','family','tier','n','test_fraction','spearman_y','school_rho_cond','ci_low','ci_high','perm_q_bh','pair_rho','school_delta_nonlinear','split_half_rho']
-    report=['# M93 — Student Outcome Factor Discovery (PRIVATE)','## Research question','Which measurable variables explain differences in later reading outcomes beyond screening? Associations, not causal effects.','## Data contract',json.dumps(contract,indent=2),'## Priority hypotheses (not promoted predictors)',priority[columns].to_markdown(index=False),'## Family evidence',fam.to_markdown(index=False),'## Highest-ranked exploratory measurements',t[columns].head(35).to_markdown(index=False),'## Measurement blockers',*(issues or ['No additional input blockers recorded.']),'## Methodological boundaries','School is diagnostic only. Outcome-blind matching followed by illustrative large-gap selection. M90 residual averaged across repeats is descriptive; statistical factor models refit within first frozen student/school repetition. Cluster bootstrap holds nuisance fits fixed; stratified permutation is approximate and BH correction exploratory. No independent audit. Item difficulty proxies reflect exposure and ability selection. Timing is not validated latency. Child localization is heuristic; random segments can contain child speech. No clinical or causal interpretations. Test coverage is availability, not predictive utility.']
+    leads=t[t.tier.eq('EXPLORATORY_LEAD')].head(25)
+    columns=['factor','family','tier','n','test_fraction','spearman_y','school_rho_cond','ci_low','ci_high','perm_q_bh','pair_rho','pair_q_bh','school_delta_nonlinear','split_half_rho','statistical_gate','predictive_gate','promotion_gate']
+    report=['# M93 — Student Outcome Factor Discovery (PRIVATE)','## Research question','Which measurable variables explain differences in later reading outcomes beyond screening? Associations, not causal effects.','## Data contract',json.dumps(contract,indent=2),'## Priority hypotheses passing all gates',priority[columns].to_markdown(index=False),'## Exploratory leads requiring independent confirmation',leads[columns].to_markdown(index=False),'## Family evidence',fam.to_markdown(index=False),'## Highest-ranked exploratory measurements',t[columns].head(35).to_markdown(index=False),'## Measurement blockers',*(issues or ['No additional input blockers recorded.']),'## Methodological boundaries','School is diagnostic only. Outcome-blind matching followed by illustrative large-gap selection. Evidence-count components are correlated diagnostics, not independent replications. M90 residual averaged across repeats is descriptive; statistical factor models refit within first frozen student/school repetition. Cluster bootstrap holds nuisance fits fixed; stratified permutation is approximate and BH correction exploratory. No independent audit. Item-level tables use task/target BH correction but remain exploratory. Item difficulty proxies reflect exposure and ability selection. Timing is not validated latency. Child localization is heuristic; random segments can contain child speech. No clinical or causal interpretations. Test coverage is availability, not predictive utility.']
     if confirmation is not None:report+=['## Compact predictive confirmation',confirmation.to_markdown(index=False),'Models use only fixed static blocks or outer-training-only selection; no global association table enters training.']
     (P/'M93_RESEARCH_REPORT_PRIVATE.md').write_text('\n\n'.join(report),encoding='utf-8')
-    atomic_json(P/'M93_RESULTS.json',dict(status='EXPLORATORY_COMPLETE',n_factors=len(t),n_test_ready=int(t.test_ready.sum()),priority_hypotheses=priority.factor.tolist(),issues=issues,contract=contract,confirmation=confirmation is not None))
+    atomic_json(P/'M93_RESULTS.json',dict(status='EXPLORATORY_COMPLETE',n_factors=len(t),n_test_ready=int(t.test_ready.sum()),priority_hypotheses=priority.factor.tolist(),exploratory_leads=leads.factor.tolist(),issues=issues,contract=contract,confirmation=confirmation is not None))
     return t,fam

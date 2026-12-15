@@ -46,7 +46,7 @@ def selected_columns(X,B,y,groups,scheme,registry,seed,max_features=8):
         if len(out)>=max_features:break
     return out
 
-def confirm(data,folds,X,registry,paths,contract,provenance,repeats=1):
+def confirm(data,folds,X,registry,paths,contract,provenance,repeats=10):
     if repeats not in (1,3,10):raise ValueError('repeats must be 1,3,10')
     R=paths['20_RESULTS'];E=paths['10_EXPERIMENTS'];meta=data.train_students;ids=np.asarray(data.ids);y=data.labels.to_numpy(float)
     B=safe_base(meta,data.train_clips)
@@ -110,7 +110,11 @@ def confirm(data,folds,X,registry,paths,contract,provenance,repeats=1):
             ref='cpu_coverage' if k in ('cpu_child','cpu_random','cpu_whole') else 'cpu_screening'
             rows.append(dict(scheme=scheme,repeat=repeat,model=k,r2=r,delta_vs_cpu_screening=r-base,matched_reference=ref,matched_delta=r-r2_score(b.y_true,b[ref]),mae=mean_absolute_error(b.y_true,b[k]),rmse=np.sqrt(mean_squared_error(b.y_true,b[k])),role='oracle' if k.startswith('oracle_') else 'candidate_or_control'))
     rep=pd.DataFrame(rows)
-    summary=rep.groupby(['scheme','model','matched_reference','role'],as_index=False).agg(r2=('r2','mean'),delta=('delta_vs_cpu_screening','mean'),matched_delta=('matched_delta','mean'),mae=('mae','mean'),r2_sd=('r2','std'),repeats=('repeat','nunique'))
+    summary=rep.groupby(['scheme','model','matched_reference','role'],as_index=False).agg(
+        r2=('r2','mean'),delta=('delta_vs_cpu_screening','mean'),matched_delta=('matched_delta','mean'),
+        mae=('mae','mean'),r2_sd=('r2','std'),delta_sd=('delta_vs_cpu_screening','std'),
+        matched_delta_sd=('matched_delta','std'),win_rate=('matched_delta',lambda x:float(np.mean(np.asarray(x)>0))),
+        repeats=('repeat','nunique'))
     save(rep,stage/'repeat_metrics_PRIVATE.parquet');save(summary,stage/'summary_PRIVATE.parquet')
     if paired:
         child_control=rep[rep.model.eq('cpu_child')].merge(rep[rep.model.eq('cpu_random')],on=['scheme','repeat'],suffixes=('_child','_random'))
