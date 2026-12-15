@@ -93,7 +93,7 @@ def setup(repo,workspace=None):
     atomic_json(paths['10_EXPERIMENTS']/'contract_PRIVATE.json',contract)
     mirror=w/'10_EXPERIMENTS'/MILESTONE/'code';mirror.mkdir(parents=True,exist_ok=True)
     repo=Path(repo)/'WildSpeech_M8'
-    for rel in ['src/wildspeech_m93','tests/test_m93.py','notebooks/WILDSPEECH_M93_OUTCOME_FACTOR_DISCOVERY_MASTER.ipynb','M93_README.md']:
+    for rel in ['src/wildspeech_m93','tests/test_m93.py','notebooks/WILDSPEECH_M93_OUTCOME_FACTOR_DISCOVERY_MASTER.ipynb','notebooks/WILDSPEECH_M93_RESULTS_REVIEW.ipynb','M93_README.md']:
         src=repo/rel;dst=mirror/rel
         if src.is_dir():shutil.copytree(src,dst,dirs_exist_ok=True,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
         else:dst.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dst)
