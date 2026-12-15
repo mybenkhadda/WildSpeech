@@ -14,7 +14,59 @@ from wildspeech_m92.cache import verify,PHONE,WORD,TASK
 MILESTONE='M93_OUTCOME_FACTOR_DISCOVERY'
 ROOT_ID='1frLjdB7smPfy7caIBQimuLXpl_5DKfAt'
 TIMING=('duration_sec','child_duration_s','child_start_fraction','speech_ratio','speech_fraction','pause_count','pause_mean_s','pause_total_s','speech_rate','voiced_fraction','vad_speech_fraction','localization_confidence')
-EVENT_WORD=tuple('event_'+k for k in WORD)
+EXTRA_WORD=('word_early_recall','word_middle_recall','word_late_recall','word_insertion_rate','word_deletion_rate','word_substitution_rate')
+WORD_ALL=tuple(WORD)+EXTRA_WORD
+EVENT_WORD=tuple('event_'+k for k in WORD_ALL)
+def transcript_evidence(expected,transcript):
+    from difflib import SequenceMatcher
+    if not isinstance(expected,str) or not isinstance(transcript,str) or not transcript.strip():return {}
+    ref=words(expected);hyp=words(transcript)
+    if not ref:return {}
+    a=word_partial_credit(expected,transcript)
+    if not any(t in FUNCTION for t in ref):a['word_function_coverage']=np.nan
+    if not any(t not in FUNCTION for t in ref):a['word_content_coverage']=np.nan
+    if not any(t.endswith(('s','ed','ing')) for t in ref):a['word_endings_coverage']=np.nan
+    matched={i for block in SequenceMatcher(None,ref,hyp,autojunk=False).get_matching_blocks() for i in range(block.a,block.a+block.size)}
+    for name,ix in zip(('early','middle','late'),np.array_split(np.arange(len(ref)),3)):
+        a['word_'+name+'_recall']=float(np.mean([i in matched for i in ix])) if len(ix) else np.nan
+    for op in ('insertion','deletion','substitution'):
+        a['word_'+op+'_rate']=float(a.get('word_'+op+'s',np.nan))/len(ref)
+    return {k:a.get(k,np.nan) for k in WORD_ALL}
+
+def attach_word_transcripts(q,root,inv,issues,provenance):
+    """Prefer verified scalar rows; keep partial external identity diagnostic."""
+    tcol=next((k for k in ('word_transcript','transcript','asr_transcript') if k in q),None)
+    if tcol is not None and q[tcol].map(lambda x:isinstance(x,str) and bool(x.strip())).any():
+        t=q[['uid','expected_text','task',tcol]].rename(columns={tcol:'transcript'}).copy()
+        provenance['word_transcript_identity']='verified_scalar_rows'
+        role='word'
+    else:
+        p=root/'features/word_asr_PRIVATE.parquet'
+        if not p.is_file():return q,{}
+        t=pd.read_parquet(p)
+        tcol=next((k for k in ('word_transcript','transcript','asr_transcript') if k in t),None)
+        if tcol is None or 'uid' not in t:issues.append('M87 word table lacks transcript/UID');return q,{}
+        if t.uid.duplicated().any() or not set(t.uid).issubset(set(inv.uid)):raise ValueError('Invalid M87 word table UID linkage')
+        expected=inv.set_index('uid')
+        idcols=['split','filename','subject_id','task','expected_text']
+        present=[k for k in idcols if k in t]
+        for k in present:
+            if not t[k].fillna('').astype(str).eq(t.uid.map(expected[k]).fillna('').astype(str)).all():raise ValueError('M87 transcript identity mismatch '+k)
+        strong=set(present)==set(idcols)
+        role='word' if strong else 'word_uid_only'
+        if not strong:issues.append('M87 external transcript has partial identity; transcript-derived factors kept diagnostic-only')
+        provenance['word_transcript_identity']='full' if strong else 'uid_plus_'+','.join(present)
+        provenance['word_table_sha256']=digest_bytes(p)
+        t=t[t.uid.isin(q.uid)].copy()
+        if 'status' in t:t=t[t.status.eq('VALID')]
+        t=t[['uid',tcol]].rename(columns={tcol:'transcript'})
+        t=t.merge(q[['uid','expected_text','task']],on='uid',validate='one_to_one')
+    values=[transcript_evidence(r.expected_text,r.transcript) if r.task=='sentence_repetition' else {} for r in t.itertuples()]
+    if not any(values):return q,{}
+    v=pd.DataFrame(values).reindex(columns=WORD_ALL);prefix='derived_' if role=='word' else 'uid_only_'
+    v=v.add_prefix(prefix);v['uid']=t.uid.to_numpy()
+    cols=[k for k in v if k!='uid' and v[k].notna().any()]
+    return q.merge(v[['uid']+cols],on='uid',how='left',validate='one_to_one'),{role:cols}
 def setup(repo,workspace=None):
     forced=workspace or os.getenv('M93_WORKSPACE')
     candidates=[Path(forced)] if forced else [Path('/content/drive/.shortcut-targets-by-id')/ROOT_ID,Path('/content/drive/MyDrive/WildSpeech_M87_ACCESS')]
@@ -113,6 +165,8 @@ def load_clips(w,data):
                 ref=q.expected_text.map(words)
                 for k,mask in [('word_function_coverage',ref.map(lambda x:any(t in FUNCTION for t in x))),('word_content_coverage',ref.map(lambda x:any(t not in FUNCTION for t in x))),('word_endings_coverage',ref.map(lambda x:any(t.endswith(('s','ed','ing')) for t in x)))]:
                     if k in blocks['word']:q.loc[~mask,k]=np.nan
+        q,derived=attach_word_transcripts(q,root,inv,issues,provenance)
+        for k,v in derived.items():blocks[k]=blocks.get(k,[])+v
         blocks['timing']=[k for k in TIMING if k!='duration_sec' and k in q and pd.api.types.is_numeric_dtype(q[k])]
         blocks={k:v for k,v in blocks.items() if v}
         cols=list(dict.fromkeys(k for v in blocks.values() for k in v))
@@ -135,14 +189,28 @@ def load_clips(w,data):
             vals=[]
             for r in ev.itertuples():
                 if r.task!='sentence_repetition' or r.status!='VALID' or r.word_asr_available!=1 or not isinstance(r.word_transcript,str) or not r.word_transcript.strip():vals.append({});continue
-                a=word_partial_credit(r.expected_text,r.word_transcript);ref=words(r.expected_text)
-                if not any(t in FUNCTION for t in ref):a['word_function_coverage']=np.nan
-                if not any(t not in FUNCTION for t in ref):a['word_content_coverage']=np.nan
-                if not any(t.endswith(('s','ed','ing')) for t in ref):a['word_endings_coverage']=np.nan
-                vals.append(a)
-            z=pd.DataFrame(vals).reindex(columns=WORD).add_prefix('event_');z['uid']=ev.uid.to_numpy()
+                vals.append(transcript_evidence(r.expected_text,r.word_transcript))
+            z=pd.DataFrame(vals).reindex(columns=WORD_ALL).add_prefix('event_');z['uid']=ev.uid.to_numpy()
             frames['train']=frames['train'].merge(z,on='uid',how='left',validate='one_to_one')
             blocks['event_word']=[k for k in EVENT_WORD if frames['train'][k].notna().any()]
+        if 'events_json' in ev:
+            rows=[]
+            for r in ev.itertuples():
+                if r.status!='VALID' or not isinstance(r.events_json,str):rows.append({});continue
+                a=json.loads(r.events_json)
+                if not isinstance(a,list):raise ValueError('Invalid event list')
+                n=len(a)
+                out={'event_n_candidates':float(n)}
+                for k in ('substitution','deletion','insertion','context_unverified','context_no_discrepancy'):
+                    out['event_'+k+'_fraction']=sum(e.get('kind')==k for e in a)/n if n else np.nan
+                conf=[float(e['posterior_confidence']) for e in a if e.get('posterior_confidence') is not None]
+                out['event_mean_confidence']=float(np.mean(conf)) if conf else np.nan
+                out['event_gap_fraction']=float(np.mean([bool(e.get('inferred_gap')) for e in a])) if n else np.nan
+                rows.append(out)
+            if any(rows):
+                e=pd.DataFrame(rows);e['uid']=ev.uid.to_numpy()
+                blocks['event_phonetic']=[k for k in e if k!='uid' and e[k].notna().any()]
+                frames['train']=frames['train'].merge(e[['uid']+blocks['event_phonetic']],on='uid',how='left',validate='one_to_one')
     else:issues.append('M811 index missing; event recall and failure analysis unavailable')
     blocks={k:v for k,v in blocks.items() if v}
     for split in frames:
