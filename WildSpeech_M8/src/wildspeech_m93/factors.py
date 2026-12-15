@@ -53,8 +53,8 @@ def make_factors(students,c,blocks,train=False):
                 vals={sid:slope(q,x,'item_score') for sid,q in g}
                 add(task+'_observed_correctness_slope_'+x,pd.Series(vals,dtype=float),'observed_correctness',task,role='oracle',source='item_score',stat='slope_'+x,definition='Regularized within-student correctness slope; minimum 3 observations')
         for family,cols in blocks.items():
-            if family in ('word','event_word') and task!='sentence_repetition':continue
-            role='diagnostic' if family=='event_word' else 'control' if family in ('random','whole','timing') else 'candidate'
+            if family in ('word','event_word','word_uid_only') and task!='sentence_repetition':continue
+            role='diagnostic' if family in ('event_word','event_phonetic','word_uid_only') else 'control' if family in ('random','whole','timing') else 'candidate'
             for col in cols:
                 if col not in d:continue
                 v=g[col];count=v.count().reindex(ids,fill_value=0)
@@ -116,7 +116,7 @@ def conditioned_factors(c,res,meta,blocks):
     out={};rows=[]
     for family,cols in blocks.items():
         for task in TASKS:
-            if family in ('word','event_word') and task!='sentence_repetition':continue
+            if family in ('word','event_word','word_uid_only') and task!='sentence_repetition':continue
             q=z[z.task.eq(task)];g=q.groupby('subject_id')
             for k in cols:
                 if k not in q:continue
