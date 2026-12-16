@@ -25,10 +25,32 @@ from wildspeech_m84.metrics import corrected_t
 
 
 PREDICTIVE_VIEWS = ("text", "recording", "phonetic", "word", "timing", "quality", "specificity")
+MODEL_CONTRACT = {
+    "catboost": {"depth": 4, "learning_rate": .035, "l2_leaf_reg": 25, "loss": "RMSE"},
+    "extra_trees": {"trees": 240, "max_depth": 8, "min_samples_leaf": 6, "max_features": .8},
+    "stacker": "centered_nnls_v1",
+}
 
 
 def _numeric(x):
     return x.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+
+def _frame_hash(frame):
+    """Hash schema, order, missingness and values for checkpoint provenance."""
+    x=_numeric(frame)
+    h=hashlib.sha256(json.dumps({"columns":list(map(str,x.columns)),
+                                 "index":list(map(str,x.index))},sort_keys=True).encode())
+    h.update(pd.util.hash_pandas_object(x,index=True).to_numpy(np.uint64).tobytes())
+    return h.hexdigest()
+
+
+def _fold_hash(folds,repeats):
+    rows=[]
+    for r in folds[folds.repeat.lt(repeats)].sort_values(["scheme","repeat","fold"]).itertuples():
+        rows.append(dict(scheme=r.scheme,repeat=int(r.repeat),fold=int(r.fold),
+                         train_pos=list(map(int,r.train_pos)),valid_pos=list(map(int,r.valid_pos))))
+    return hashlib.sha256(json.dumps(rows,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
 
 def _usable(train, minimum_fraction=.10):
@@ -164,8 +186,14 @@ def evaluate(data, folds, views, output=None, repeats=3, seed=94,
     views={name:_numeric(frame).add_prefix(name+"__") for name,frame in views.items()}
     active=[v for v in PREDICTIVE_VIEWS if v in views and not views[v].empty]
     source_names=["screening",*active]
-    signature=hashlib.sha256(json.dumps(dict(columns={k:list(views[k]) for k in source_names},repeats=repeats,
-                                                cat_iterations=cat_iterations,inner_iterations=inner_iterations),sort_keys=True).encode()).hexdigest()
+    signature_payload=dict(
+        views={k:_frame_hash(v) for k,v in views.items()},
+        folds=_fold_hash(folds,repeats),ids=list(map(str,ids)),
+        labels=hashlib.sha256(np.asarray(y,dtype=np.float64).tobytes()).hexdigest(),
+        groups=hashlib.sha256(np.asarray(data.groups,dtype=str).astype("U").tobytes()).hexdigest(),
+        repeats=repeats,seed=int(seed),cat_iterations=cat_iterations,
+        inner_iterations=inner_iterations,model_contract=MODEL_CONTRACT)
+    signature=hashlib.sha256(json.dumps(signature_payload,sort_keys=True).encode()).hexdigest()
     root=Path(output) if output else None
     checkpoint=root/"multiview_checkpoints"/signature[:16] if root else None
     if checkpoint:checkpoint.mkdir(parents=True,exist_ok=True)
@@ -229,6 +257,8 @@ def evaluate(data, folds, views, output=None, repeats=3, seed=94,
     oof=pd.concat(rows,ignore_index=True);weights=pd.concat(weights,ignore_index=True);importance=pd.concat(importance,ignore_index=True)
     expected=len(ids)*2*repeats*oof.model.nunique()
     if len(oof)!=expected or oof.duplicated(["scheme","repeat","model","pos"]).any():raise RuntimeError("Incomplete multiview OOF")
+    if not np.allclose(oof.y_true.to_numpy(float),y[oof.pos.to_numpy(int)],rtol=0,atol=0):
+        raise RuntimeError("Checkpoint target/position mismatch")
     result=summarize(oof,meta);result.update(oof=oof,weights=weights,importance=importance,signature=signature,active_views=active)
     return result
 

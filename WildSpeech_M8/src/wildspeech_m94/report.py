@@ -62,14 +62,26 @@ def write_deep_report(paths,contract,overview,registry,raw_association,
     school=candidates[candidates.scheme.eq("school")].sort_values("mean_delta_r2",ascending=False)
     best_student=student.iloc[0].to_dict() if len(student) else {}
     best_school=school.iloc[0].to_dict() if len(school) else {}
-    top_cond=conditional_association.query("scheme == 'school'").head(15) if len(conditional_association) else pd.DataFrame()
+    top_cond=(conditional_association.query("scheme == 'school' and view != 'controls'").head(15)
+              if len(conditional_association) else pd.DataFrame())
     actions=[]
-    if not model_result.get("active_views"):
+    active=set(model_result.get("active_views",[]))
+    if not active:
         actions.append(dict(priority="P0",action="Restore verified train/test audio-text feature coverage",reason="No deployable non-screening view was available."))
-    if best_school and best_school.get("mean_delta_r2",0)>0 and best_school.get("control_margin",0)>0:
-        actions.append(dict(priority="P0",action="Confirm the best school-robust fusion arm on all 10 repeats",reason=f"Current best school arm above controls: {best_school.get('model')}"))
+    if "word" not in active:
+        actions.append(dict(priority="P0",action="Repair UID-linked child transcript identity and construct a genuine child-ASR view",reason="The current text view contains prompt/administration features; no deployable child-word view exists."))
+    winners=[]
+    for model,g in candidates.groupby("model"):
+        z=g.set_index("scheme")
+        if not {"student","school"}.issubset(z.index):continue
+        a=z.loc["student"];b=z.loc["school"]
+        if (a.mean_delta_r2>0 and b.mean_delta_r2>=.01 and b.repeat_win_rate>=.70 and
+                b.fold_win_rate>=.60 and b.corrected_t>=2. and b.control_margin>0):winners.append(model)
+    passed=bool(winners)
+    if passed:
+        actions.append(dict(priority="P0",action="Advance the school-robust fusion arm to locked final fitting",reason=f"All predeclared improvement gates passed: {', '.join(winners)}"))
     else:
-        actions.append(dict(priority="P0",action="Improve representation quality before increasing model complexity",reason="No fusion arm has yet shown positive school-disjoint gain."))
+        actions.append(dict(priority="P0",action="Improve child-response representation before increasing model complexity",reason="No arm passed the joint student/school, repeat, fold, corrected-t and control gates."))
     if len(top_cond):
         family=top_cond.groupby("view").abs_conditional_rho.median().sort_values(ascending=False).index[0]
         actions.append(dict(priority="P1",action=f"Engineer reliability and interaction features around the {family} view",reason="Strongest median school-adjusted association among available views."))
@@ -79,8 +91,9 @@ def write_deep_report(paths,contract,overview,registry,raw_association,
         dict(priority="P2",action="Complete blinded human localization and correctness review",reason="Automated child/phonetic interpretations remain provisional."),
     ])
     action_table=pd.DataFrame(actions);save(action_table,R/"M94_ACTION_PLAN_PRIVATE.parquet")
-    payload=dict(status="MULTIMODAL_DEEP_ANALYSIS_COMPLETE",contract=contract,
+    payload=dict(status="ADVANCE" if passed else "NO_VALIDATED_INCREMENTAL_SPEECH_GAIN",contract=contract,
                  signature=model_result.get("signature"),active_views=model_result.get("active_views",[]),
+                 advancement_passed=passed,advancement_winners=winners,
                  best_student=best_student,best_school=best_school,issues=issues)
     atomic_json(P/"M94_DEEP_RESULTS.json",payload)
     def table(x,n=30):
