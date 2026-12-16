@@ -14,6 +14,8 @@ CODE_FILES=(
     "src/wildspeech_m94/__init__.py","src/wildspeech_m94/inputs.py",
     "src/wildspeech_m94/annotation.py","src/wildspeech_m94/measurement.py",
     "src/wildspeech_m94/evaluation.py","src/wildspeech_m94/report.py",
+    "src/wildspeech_m93/inputs.py","src/wildspeech_m91/assessment.py",
+    "src/wildspeech_m87/contracts.py","src/wildspeech_m87/audio_io.py",
     "tests/test_m94.py",
     "notebooks/WILDSPEECH_M94_VALIDATED_CHILD_RESPONSE_MASTER.ipynb",
     "M94_README.md")

@@ -26,7 +26,7 @@ def write_report(paths,contract,queue_status,agreement,localization,scoring,meas
               "## Candidate registry",registry.to_markdown(index=False),
               "## Frozen-fold confirmation",summary.to_markdown(index=False) if len(summary) else "Blocked until the combined measurement gate passes.",
               "## Advancement gate","```json\n"+json.dumps(gate,indent=2)+"\n```",
-              "## Boundaries","No outcome or item-score fields enter the annotation queue. Speech factors cannot advance without human localization, reliability, school-disjoint improvement and negative-control superiority.",
+              "## Boundaries","Reviewers see neither outcome/item-score fields nor algorithm predictions. Frozen localization predictions are joined only after human annotations are finalized. Speech factors cannot advance without human localization, reliability, school-disjoint improvement and negative-control superiority.",
               "## Input issues",*(issues or ["None recorded."])]
     (P/"M94_RESEARCH_REPORT_PRIVATE.md").write_text("\n\n".join(sections),encoding="utf-8")
     return payload

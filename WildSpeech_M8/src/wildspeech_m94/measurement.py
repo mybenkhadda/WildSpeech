@@ -25,12 +25,13 @@ def localization_evidence(reviewed,min_reviewed=200):
     groups=z.groupby(["task","instrument"],dropna=False).agg(
         n=("uid","size"),presence_accuracy=("_pred",lambda s:float(np.mean(s.to_numpy()==z.loc[s.index,"_present"].to_numpy()))),
         median_iou=("_iou","median"),median_boundary_error_s=("_boundary","median")).reset_index()
-    eligible=groups[groups.n>=10]
-    worst=float(eligible.presence_accuracy.min()) if len(eligible) else np.nan
+    groups_supported=bool(len(groups) and set(TASKS).issubset(set(groups.task)) and groups.n.ge(10).all())
+    worst=float(groups.presence_accuracy.min()) if groups_supported else np.nan
     med_iou=float(np.nanmedian(iou[present.to_numpy()&pred.to_numpy()])) if np.isfinite(iou[present.to_numpy()&pred.to_numpy()]).any() else np.nan
     med_boundary=float(np.nanmedian(boundary[present.to_numpy()&pred.to_numpy()])) if np.isfinite(boundary[present.to_numpy()&pred.to_numpy()]).any() else np.nan
-    passed=bool(len(d)>=min_reviewed and f1>=.85 and med_iou>=.60 and med_boundary<=.75 and np.isfinite(worst) and worst>=.75)
-    summary=dict(reviewed=len(d),presence_precision=precision,presence_recall=recall,presence_f1=f1,median_iou=med_iou,median_boundary_error_s=med_boundary,worst_group_presence_accuracy_n10=worst,localization_gate_passed=passed)
+    passed=bool(len(d)>=min_reviewed and groups_supported and f1>=.85 and med_iou>=.60 and med_boundary<=.75 and np.isfinite(worst) and worst>=.75)
+    summary=dict(reviewed=len(d),presence_precision=precision,presence_recall=recall,presence_f1=f1,median_iou=med_iou,median_boundary_error_s=med_boundary,
+                 all_task_instrument_groups_n10=groups_supported,worst_group_presence_accuracy_n10=worst,localization_gate_passed=passed)
     return summary,groups
 
 def scoring_evidence(reviewed,clips,min_reviewed=100):
@@ -51,9 +52,11 @@ def scoring_evidence(reviewed,clips,min_reviewed=100):
     groups=pd.DataFrame(rows,columns=["task","n","spearman","mae"])
     overall=float(spearmanr(x._human,x._pred).statistic) if len(x)>=20 and x._human.nunique()>1 and x._pred.nunique()>1 else np.nan
     mae=float(np.mean(np.abs(x._human-x._pred))) if len(x) else np.nan
-    eligible=groups[groups.n>=30];worst=float(eligible.spearman.min()) if len(eligible) else np.nan
-    passed=bool(len(x)>=min_reviewed and np.isfinite(overall) and overall>=.35 and mae<=.35 and np.isfinite(worst) and worst>=.15)
-    return dict(reviewed_scored=len(x),spearman=overall,mae=mae,worst_task_spearman_n30=worst,scoring_gate_passed=passed),groups
+    tasks_supported=bool(set(TASKS).issubset(set(groups.task)) and groups.set_index("task").reindex(TASKS).n.ge(30).all())
+    worst=float(groups.set_index("task").reindex(TASKS).spearman.min()) if tasks_supported else np.nan
+    passed=bool(len(x)>=min_reviewed and tasks_supported and np.isfinite(overall) and overall>=.35 and mae<=.35 and np.isfinite(worst) and worst>=.15)
+    return dict(reviewed_scored=len(x),spearman=overall,mae=mae,all_tasks_n30=tasks_supported,
+                worst_task_spearman_n30=worst,scoring_gate_passed=passed),groups
 
 def _slope(g,x,y):
     z=g[[x,y]].apply(pd.to_numeric,errors="coerce").dropna()
@@ -95,6 +98,10 @@ def make_composites(students,clips,localization_passed):
     add("cross_task_accuracy_mean",task_accuracy.mean(axis=1),"cross_task","m94_consistency","Mean child accuracy across tasks")
     add("cross_task_consistency",-task_accuracy.std(axis=1),"cross_task","m94_consistency","Negative between-task accuracy SD")
     X=pd.DataFrame(factors,index=ids);R=pd.DataFrame(registry)
+    coverage=X.notna().mean();nonconstant=X.nunique(dropna=True).gt(1)
+    R["student_coverage"]=R.factor.map(coverage).astype(float)
+    R["nonconstant"]=R.factor.map(nonconstant).fillna(False).astype(bool)
+    R["test_ready"]=R.test_ready&R.student_coverage.ge(.80)&R.nonconstant
     forbidden=[k for k in X if any(x in k.lower() for x in ("outcome","item_score","residual","label"))]
     if forbidden:raise RuntimeError("Forbidden target-derived composite: "+", ".join(forbidden))
     return X,R

@@ -143,7 +143,10 @@ def load_clips(w,data):
         raw=inv[inv.split.eq(split)].reset_index(drop=True)
         # Explicitly never use test item_score, even if supplied.
         c=normalize(students,raw,scored=(split=='train'))
-        c['uid']=raw.uid;c['split']=split;c['sample_rate']=c.subject_id.map(students.original_sample_rate)
+        # ``normalize`` deliberately keeps only modelling columns. Restore the
+        # immutable audio identity needed by downstream review/materialization.
+        c['uid']=raw.uid.to_numpy();c['split']=split;c['filename']=raw.filename.to_numpy()
+        c['sample_rate']=c.subject_id.map(students.original_sample_rate)
         frames[split]=c
     paths=[];root=None
     for r in (w/'03_FEATURE_CACHES/M87',w/'WildSpeech_M87/speech'):

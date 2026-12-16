@@ -10,6 +10,7 @@ REVIEW_COLUMNS=(
     "annotator_id","review_status","human_child_present","human_start_s","human_end_s",
     "human_adult_overlap","human_multiple_attempts","human_correctness",
     "human_transcript","primary_error","review_note")
+BLINDED_COLUMNS=("uid","task","expected_text","duration_sec")
 ERRORS=("none","deletion","insertion","substitution","mixed","unclear","not_applicable")
 CORRECTNESS=("correct","partial","incorrect","unclear","not_applicable")
 
@@ -24,6 +25,9 @@ def _bins(series,edges,labels):
 
 def build_queue(data,clips,n=1000,seed=94):
     """Select training clips without reading outcome or item-score columns."""
+    required={"uid","split","filename","subject_id","task","key","expected_text","duration_sec"}
+    missing=required-set(clips.columns)
+    if missing:raise ValueError("Review queue source is missing immutable fields: "+", ".join(sorted(missing)))
     c=clips.copy();c["subject_id"]=c.subject_id.astype(str)
     c["instrument"]=c.subject_id.map(data.train_students.instrument)
     c["school_id"]=c.subject_id.map(data.train_students.school_id).fillna("UNKNOWN").astype(str)
@@ -65,6 +69,24 @@ def build_queue(data,clips,n=1000,seed=94):
     if forbidden:raise RuntimeError("Outcome leakage in annotation queue: "+", ".join(forbidden))
     return queue.reset_index(drop=True)
 
+def blinded_review_template(queue):
+    """Return the reviewer-facing sheet without model predictions or strata.
+
+    Predicted localization fields remain in the private queue and are joined
+    only after human annotations have been frozen.
+    """
+    required=set(BLINDED_COLUMNS)|{"filename"}
+    missing=required-set(queue.columns)
+    if missing:raise ValueError("Cannot build blinded review template: "+", ".join(sorted(missing)))
+    d=queue[list(BLINDED_COLUMNS)].copy()
+    d["audio_file"]=d.uid.astype(str)+".wav"
+    for col in REVIEW_COLUMNS:
+        d[col]="" if col in ("annotator_id","review_status","human_transcript","primary_error","review_note") else np.nan
+    d["review_status"]="PENDING";d["primary_error"]="not_applicable"
+    forbidden=[c for c in d if c.startswith("pred_") or "confidence" in c.lower() or c in ("instrument","school_id","filename")]
+    if forbidden:raise RuntimeError("Reviewer template is not blinded: "+", ".join(forbidden))
+    return d
+
 def save_queue(queue,path):
     p=Path(path);p.parent.mkdir(parents=True,exist_ok=True);queue.to_csv(p,index=False);return p
 
@@ -90,7 +112,9 @@ def validate_annotations(table,min_reviewed=200):
     forbidden=_forbidden_columns(d.columns)
     if forbidden:raise ValueError("Annotation file contains forbidden outcome columns: "+", ".join(forbidden))
     final=d.review_status.astype(str).str.upper().isin(("REVIEWED","ADJUDICATED","FINAL"))
+    missing_annotator=final&d.get("annotator_id",pd.Series("",index=d.index)).fillna("").astype(str).str.strip().eq("")
     reviewed=d[final].copy();errors=[];resolved=[];unresolved=0
+    if missing_annotator.any():errors.append(f"{int(missing_annotator.sum())} completed rows need annotator_id")
     for uid,g in reviewed.groupby("uid",sort=False):
         adjudicated=g[g.review_status.astype(str).str.upper().isin(("ADJUDICATED","FINAL"))]
         if len(adjudicated):resolved.append(adjudicated.iloc[-1])
@@ -111,14 +135,17 @@ def validate_annotations(table,min_reviewed=200):
     if missing_correctness.any():errors.append(f"{int(missing_correctness.sum())} child-present rows need human_correctness")
     if unresolved:errors.append(f"{unresolved} multiply reviewed UIDs require ADJUDICATED or FINAL resolution")
     duplicate_reviews=int(d.duplicated(["uid","annotator_id"],keep=False).sum()) if "annotator_id" in d else 0
+    if duplicate_reviews:errors.append(f"{duplicate_reviews} rows duplicate uid × annotator_id")
     return dict(rows=len(d),review_rows=int(final.sum()),reviewed_uids=len(x),unresolved_uids=unresolved,ready=bool(len(x)>=min_reviewed and not errors),errors=errors,duplicate_reviews=duplicate_reviews),x
 
 def reviewer_agreement(table):
     d=pd.read_csv(table) if not isinstance(table,pd.DataFrame) else table.copy()
-    if "annotator_id" not in d or d.annotator_id.replace("",np.nan).nunique()<2:return dict(pairs=0,status="ONE_REVIEWER")
     # Agreement is measured only between independent reviews. Adjudication is a
     # resolution, not a second opinion, and must not inflate agreement.
     x=d[d.review_status.astype(str).str.upper().eq("REVIEWED")].copy()
+    if x.empty:return dict(pairs=0,boundary_pairs=0,status="NO_REVIEWS")
+    if "annotator_id" not in x or x.annotator_id.replace("",np.nan).nunique()<2:
+        return dict(pairs=0,boundary_pairs=0,status="ONE_REVIEWER")
     pairs=[]
     for uid,g in x.groupby("uid"):
         if len(g)<2:continue
@@ -134,9 +161,10 @@ def reviewer_agreement(table):
                 sa,ea,sb,eb=bounds
                 inter=max(0,min(ea,eb)-max(sa,sb));union=max(ea,eb)-min(sa,sb);iou=inter/max(union,1e-8)
         pairs.append((pa,pb,iou))
-    if not pairs:return dict(pairs=0,status="NO_OVERLAP")
+    if not pairs:return dict(pairs=0,boundary_pairs=0,status="NO_OVERLAP")
     a=np.array([p[0] for p in pairs]);b=np.array([p[1] for p in pairs]);agree=float(np.mean(a==b))
     pe=float(a.mean()*b.mean()+(1-a.mean())*(1-b.mean()));kappa=(agree-pe)/(1-pe) if pe<1 else np.nan
     iou=np.array([p[2] for p in pairs],float)
-    return dict(pairs=len(pairs),presence_agreement=agree,presence_kappa=float(kappa),median_boundary_iou=float(np.nanmedian(iou)) if np.isfinite(iou).any() else None,status="OK")
+    return dict(pairs=len(pairs),boundary_pairs=int(np.isfinite(iou).sum()),presence_agreement=agree,
+                presence_kappa=float(kappa),median_boundary_iou=float(np.nanmedian(iou)) if np.isfinite(iou).any() else None,status="OK")
 

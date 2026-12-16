@@ -24,7 +24,7 @@ The first run creates:
 - `human_localization_annotations_PRIVATE.csv`
 - `M94_ANNOTATION_GUIDE_PRIVATE.md`
 
-Fill the human annotation file, preserve one row per `uid × annotator_id`, set `review_status` to `REVIEWED`, `ADJUDICATED` or `FINAL`, then rerun. Full clip audio can be materialized from the original seekable training TAR by setting `M94_MATERIALIZE_AUDIO=1` and optionally `M94_TRAIN_TAR`.
+Fill only the blinded human annotation file; reviewers must not open the internal queue containing predicted localization fields. Preserve one row per `uid × annotator_id`, set independent reviews to `REVIEWED`, and add a separate `ADJUDICATED` or `FINAL` row for every multiply reviewed UID. At least 200 UIDs must be resolved and at least 40 must have two independent reviews. Review-audio materialization is enabled by default. It reuses a complete local `train_audio.tar` or downloads it directly from [Zenodo record 24635291](https://zenodo.org/records/24635291) using resumable `wget`, verifies the exact archive size, and decodes only the selected clips. Set `M94_MATERIALIZE_AUDIO=0` to skip or `M94_TRAIN_TAR` to force a mounted archive.
 
 ## Interpretation
 
