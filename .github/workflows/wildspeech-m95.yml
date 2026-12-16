@@ -10,6 +10,7 @@ on:
       - 'WildSpeech_M8/tests/test_m94.py'
       - 'WildSpeech_M8/notebooks/WILDSPEECH_M95_CHILD_MULTIMODAL_REPRESENTATION_MASTER.ipynb'
       - 'WildSpeech_M8/M95_README.md'
+      - 'WildSpeech_M8/pyproject.toml'
       - '.github/workflows/wildspeech-m95.yml'
   pull_request:
     paths:
@@ -18,6 +19,7 @@ on:
       - 'WildSpeech_M8/src/wildspeech_m94/report.py'
       - 'WildSpeech_M8/tests/test_m95.py'
       - 'WildSpeech_M8/notebooks/WILDSPEECH_M95_CHILD_MULTIMODAL_REPRESENTATION_MASTER.ipynb'
+      - 'WildSpeech_M8/pyproject.toml'
       - '.github/workflows/wildspeech-m95.yml'
   workflow_dispatch:
 
