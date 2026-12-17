@@ -1,7 +1,11 @@
 # M9.6 — From-zero outcome and multimodal research
 
 Open `notebooks/WILDSPEECH_M96_FROM_ZERO_RESEARCH_MASTER.ipynb` on branch
-`m94-validated-child-response`. It rebuilds the official six-CSV dataset,
+`m94-validated-child-response`. In Colab, the setup downloads all eight files
+from Zenodo record 24635291 using direct `wget -c` file URLs. It verifies the
+record's MD5 for every file, retains incomplete `.part` files, and never
+replaces an existing destination before the checksum passes. Set
+`M96_AUTO_DOWNLOAD=0` to use only previously verified local files. It rebuilds the official six-CSV dataset,
 canonical audio identity and original M8.4 fold algorithm. It reads no previous
 result or feature cache and writes only to a new private M9.6 output directory.
 
@@ -20,20 +24,25 @@ M96_WORKSPACE=/path/to/private_workspace
 M96_OUTPUT=/path/to/new_private_results
 M96_LOCALIZE_AUDIT=1
 M96_MATERIALIZE_REVIEW=1
-M96_EXTRACT_ACOUSTIC=1
-M96_RUN_ASR=1
-M96_ASR_MODEL=<model-id>
-M96_ASR_REVISION=<immutable-revision>
-M96_RUN_EMBEDDING=1
-M96_EMBED_MODEL=<model-id>
-M96_EMBED_REVISION=<immutable-revision>
+M96_EXTRACT_ACOUSTIC=1                  # default in the master notebook
+M96_RUN_ASR=1                           # default in the master notebook
+M96_ASR_MODEL=openai/whisper-tiny.en    # override for a child-speech ASR
+M96_ASR_REVISION=<immutable-revision>   # optional; resolved to Hub SHA otherwise
+M96_RUN_EMBEDDING=1                     # default in the master notebook
+M96_EMBED_MODEL=facebook/wav2vec2-base # override with a suitable encoder
+M96_EMBED_REVISION=<immutable-revision> # optional; resolved to Hub SHA otherwise
+M96_GPU_BATCH_SIZE=16                   # CUDA spectral extraction batches
 M96_RESPONSE_TARGETS=/private/uid_target_text.csv
 M96_TRAIN_TAR=/path/to/train_audio.tar
 M96_TEST_TAR=/path/to/test_audio.tar
 ```
 
-Missing tar archives download from Zenodo record 24635291 with resumable
-`wget`. Audio inference uses an outcome-blind, last-speech-span VAD candidate,
+Audio decoding and VAD run on CPU. Acoustic spectral features are computed in
+CUDA batches; ASR and speech encoder inference also use CUDA. A GPU runtime is
+required when any extraction flag is enabled. The default ASR is an exploratory
+English speech model, **not** a validated child-ASR system. The Hugging Face
+model commit SHAs are stored with private extraction contracts. Audio inference
+uses an outcome-blind, last-speech-span VAD candidate,
 which is **not** child speaker identification. Human-reviewed boundaries
 override candidates. Shards are bound to archive bytes, UIDs, model revision
 and boundaries; changing those inputs requires a new extraction directory.

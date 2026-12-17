@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from wildspeech_m96.pipeline import prepare,evaluate,report,task_text
+from wildspeech_m96 import download
 
 
 def test_task_text_requires_correct_response_for_non_repetition():
@@ -51,3 +52,26 @@ def test_fresh_official_shaped_pipeline(tmp_path,monkeypatch):
     assert not summary['summary'].empty and (tmp_path/'report/M96_REPORT_PRIVATE.md').is_file()
     with pytest.raises(ValueError,match='Leaked'):
         evaluate(data,train,folds,train[['uid','item_score']],repeats=1,iterations=5)
+
+
+def test_direct_download_verifies_before_replacing(tmp_path,monkeypatch):
+    import hashlib
+    expected=hashlib.md5(b'official bytes').hexdigest()
+    monkeypatch.setitem(download.MD5,'train_labels.csv',expected)
+    path=tmp_path/'train_labels.csv'
+    path.write_bytes(b'old file')
+    calls=[]
+    def fake_wget(args,check):
+        calls.append(args)
+        assert 'zenodo.org/records/24635291/files/train_labels.csv?download=1' in args[-1]
+        Path(args[args.index('-O')+1]).write_bytes(b'official bytes')
+    from pathlib import Path
+    monkeypatch.setattr(download.subprocess,'run',fake_wget)
+    assert download.ensure_file('train_labels.csv',path)==path
+    assert path.read_bytes()==b'official bytes'
+    assert download.ensure_file('train_labels.csv',path)==path and len(calls)==1
+    path.write_bytes(b'old file')
+    def corrupt(args,check):Path(args[args.index('-O')+1]).write_bytes(b'incomplete')
+    monkeypatch.setattr(download.subprocess,'run',corrupt)
+    with pytest.raises(RuntimeError,match='MD5 mismatch'):download.ensure_file('train_labels.csv',path)
+    assert path.read_bytes()==b'old file'
